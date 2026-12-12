@@ -1,7 +1,7 @@
 {
   "name": "codex-rebuild",
   "productName": "Codex",
-  "version": "26.1209.21055",
+  "version": "26.1209.22210",
   "description": "Codex Electron App - Cross-platform Build",
   "main": "src/.vite/build/bootstrap.js",
   "scripts": {
@@ -68,8 +68,8 @@
   "codexSparkleFeedUrl": "https://persistent.oaistatic.com/codex-app-prod/appcast.xml",
   "codexSparklePublicKey": "rhcBvttuqDFriyNqwTQJR3L4UT1WjIK4QxtwtwusVic=",
   "upstreamVersions": {
-    "macOS-arm64": "26.1209.21055",
-    "macOS-x64": "26.1209.21055",
-    "Windows": "26.1201.5006.0"
+    "macOS-arm64": "26.1209.22210",
+    "macOS-x64": "26.1209.22210",
+    "Windows": "26.1209.2770.0"
   }
 }
