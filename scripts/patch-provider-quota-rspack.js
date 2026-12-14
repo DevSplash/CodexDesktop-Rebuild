@@ -1,6 +1,8 @@
 /** Adapt the provider-aware quota patch to Rspack's ESM chunk/module tables. */
 const { parse } = require("acorn");
 
+const PROVIDER_MODULE_ALIAS = "__codexThreadProvMod";
+
 function walk(node, visit, root = node, ownScope = false) {
   if (!node?.type || ownScope && node !== root && /Function/.test(node.type)) return;
   visit(node);
@@ -158,15 +160,46 @@ function patchRspackFiles(files, { patchSource, quotaAtoms }) {
   const changes = [];
   for (const module of composers) {
     const data = parsed.get(module);
-    const references = [host, provider, account, combined].map(origin => data.reference(origin));
+    let moduleSource = module.source;
+    let providerRef = data.reference(provider);
+    if (!providerRef && provider && module.requireName) {
+      // 26.1209.41427+ dropped the direct RZsu import from the composer module.
+      // Never call `module.requireName("RZsu")` inside the composer component
+      // body because minified local variables (e.g. `let t,n`) shadow `n`.
+      // Bind a unique module-scope alias beside the module's top-level imports.
+      const [providerModId, providerExportName] = JSON.parse(provider);
+      const declPrefix = `const ${PROVIDER_MODULE_ALIAS}=${module.requireName}(${JSON.stringify(providerModId)});`;
+      if (!moduleSource.includes(declPrefix)) {
+        const firstImportStmt = data.ast.body.find(
+          node =>
+            node.type === "VariableDeclaration" &&
+            node.declarations.some(
+              d =>
+                d.init?.type === "CallExpression" &&
+                d.init.callee?.name === module.requireName &&
+                typeof d.init.arguments[0]?.value === "string",
+            ),
+        );
+        const insertAt = firstImportStmt ? firstImportStmt.start : 0;
+        moduleSource =
+          moduleSource.slice(0, insertAt) + declPrefix + moduleSource.slice(insertAt);
+      }
+      providerRef = `${PROVIDER_MODULE_ALIAS}[${JSON.stringify(providerExportName)}]`;
+    }
+    const references = [
+      data.reference(host),
+      providerRef,
+      data.reference(account),
+      data.reference(combined),
+    ];
     const hasSplitRefs = Boolean(references[0] && references[2]);
     const hasCombinedRef = Boolean(references[3]);
     if (!references[1] || (!hasSplitRefs && !hasCombinedRef)) {
       throw new Error("Rspack composer quota/provider imports missing");
     }
-    const result = patchSource(module.source, { rspackReferences: references });
+    const result = patchSource(moduleSource, { rspackReferences: references });
     if (result.status === "error") throw new Error(`${module.file.name}: ${result.reason}`);
-    if (result.status === "already") continue;
+    if (result.status === "already" && moduleSource === module.source) continue;
     const edits = updates.get(module.file) ?? [];
     edits.push({ start: module.start, end: module.end, code: result.code });
     updates.set(module.file, edits);

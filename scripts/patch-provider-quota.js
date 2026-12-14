@@ -172,6 +172,38 @@ function unique(items, label) {
   return items[0];
 }
 
+function extractAtomReadCall(init, source) {
+  if (init?.type !== "CallExpression") return null;
+  if (init.arguments.length === 2) {
+    return {
+      atomNode: init.arguments[0],
+      argNode: init.arguments[1],
+      emit(atomExpr, argExpr) {
+        return `(${source.slice(init.callee.start, init.callee.end)})(${atomExpr},${argExpr})`;
+      },
+    };
+  }
+  // 26.1209.41427+ splits atom-family selection from subscription:
+  // `(0, a.L7)((0, i.WT)(atom, arg))`.
+  if (
+    init.arguments.length === 1 &&
+    init.arguments[0]?.type === "CallExpression" &&
+    init.arguments[0].arguments.length === 2
+  ) {
+    const inner = init.arguments[0];
+    return {
+      atomNode: inner.arguments[0],
+      argNode: inner.arguments[1],
+      emit(atomExpr, argExpr) {
+        const outerCallee = source.slice(init.callee.start, init.callee.end);
+        const innerCallee = source.slice(inner.callee.start, inner.callee.end);
+        return `(${outerCallee})((${innerCallee})(${atomExpr},${argExpr}))`;
+      },
+    };
+  }
+  return null;
+}
+
 // This function is embedded into the frontend and must remain self-contained.
 // A custom provider ID does not imply a custom endpoint: without base_url,
 // ChatGPT authentication still defaults to chatgpt.com/backend-api/codex.
@@ -289,22 +321,24 @@ function patchSource(source, metadata, initialImport) {
     // 26.1120+ subscribes to a single combined quota-reasons selector atom in
     // the composer and appends its string directly into submitDisabledReasons.
     const combinedGates = combinedQuotaAtom
-      ? declarations.filter(node =>
-          node.init?.type === "CallExpression" &&
-          referenceKey(node.init.arguments[0]) === combinedQuotaAtom &&
-          node.init.arguments.length === 2)
+      ? declarations
+          .map(node => ({ node, call: extractAtomReadCall(node.init, source) }))
+          .filter(({ call }) => call && referenceKey(call.atomNode) === combinedQuotaAtom)
       : [];
 
     let statement = null;
-    let atomReaderCallee = null;
+    let emitThreadProviderRead = null;
     const readEdits = [];
 
     if (combinedGates.length > 0) {
-      const combinedGate = unique(combinedGates, "Combined quota-reasons gate");
-      if (resolveAlias(host.name) !== resolveAlias(combinedGate.init.arguments[1].name)) {
+      const { node: combinedGate, call: combinedCall } = unique(
+        combinedGates,
+        "Combined quota-reasons gate",
+      );
+      if (resolveAlias(host.name) !== resolveAlias(combinedCall.argNode.name)) {
         throw new Error("Composer config and quota hosts differ");
       }
-      atomReaderCallee = combinedGate.init.callee;
+      emitThreadProviderRead = combinedCall.emit;
       const gateName = combinedGate.id.name;
       const gateReads = ownNodes.filter(node =>
         node.type === "Identifier" && node.name === gateName && node.start > combinedGate.end);
@@ -365,9 +399,13 @@ function patchSource(source, metadata, initialImport) {
       const referenced = disabled
         ? new Set(nodes(disabled.init, node => node.type === "Identifier").map(node => node.name))
         : new Set(reasonReads.keys());
-      const hardBlock = unique(declarations.filter(node => referenced.has(node.id.name) &&
-        node.init?.type === "CallExpression" && referenceKey(node.init.arguments[0]) === hardBlockAtom &&
-        node.init.arguments.length === 2), "Host quota gate");
+      const { node: hardBlock, call: hardBlockCall } = unique(
+        declarations
+          .filter(node => referenced.has(node.id.name))
+          .map(node => ({ node, call: extractAtomReadCall(node.init, source) }))
+          .filter(({ call }) => call && referenceKey(call.atomNode) === hardBlockAtom),
+        "Host quota gate",
+      );
       const directAccountGate = declarations.filter(node => referenced.has(node.id.name) && node.init &&
         nodes(node.init, child => child.type === "CallExpression" && child.arguments.length === 1 &&
           nativeQuotaAtoms.has(referenceKey(child.arguments[0]))).length > 0);
@@ -377,10 +415,10 @@ function patchSource(source, metadata, initialImport) {
         nodes(node.init, child => nativeQuotaAtoms.has(referenceKey(child))).length > 0);
       const baseBlock = unique(directAccountGate.length ? directAccountGate : indirectAccountGate,
         "Account quota gate");
-      if (resolveAlias(host.name) !== resolveAlias(hardBlock.init.arguments[1].name)) {
+      if (resolveAlias(host.name) !== resolveAlias(hardBlockCall.argNode.name)) {
         throw new Error("Composer config and quota hosts differ");
       }
-      atomReaderCallee = hardBlock.init.callee;
+      emitThreadProviderRead = hardBlockCall.emit;
       const gateRoots = disabled
         ? [hardBlock, baseBlock].map(gate => ({ gate, root: disabled.init }))
         : [hardBlock, baseBlock].map(gate => ({
@@ -409,7 +447,35 @@ function patchSource(source, metadata, initialImport) {
     }
 
     if (config.end > statement.start) throw new Error("Composer config is resolved after submission gating");
-    const guard = `${MARKER}\nconst ${THREAD_PROVIDER}=(${source.slice(atomReaderCallee.start, atomReaderCallee.end)})(${threadProviderAtom},${conversation.name}),` +
+    // Verify that the module-scope threadProviderAtom reference is not shadowed
+    // by any local variable or parameter declared inside the composer component
+    // (for example, `let t, n` shadowing Rspack's `n` require parameter).
+    const composerLocals = new Set();
+    for (const p of composer.params ?? []) {
+      if (p.type === "Identifier") composerLocals.add(p.name);
+    }
+    for (const node of ownNodes) {
+      if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+        composerLocals.add(node.id.name);
+      } else if (node.type === "ObjectPattern") {
+        for (const prop of node.properties) {
+          if (prop.value?.type === "Identifier") composerLocals.add(prop.value.name);
+        }
+      } else if (node.type === "FunctionDeclaration" && node !== composer && node.id?.type === "Identifier") {
+        composerLocals.add(node.id.name);
+      }
+    }
+    const atomExprAst = parseModule(`(${threadProviderAtom});`).body[0].expression;
+    let atomRootNode = atomExprAst;
+    while (atomRootNode?.type === "MemberExpression" || atomRootNode?.type === "CallExpression") {
+      atomRootNode = atomRootNode.type === "MemberExpression" ? atomRootNode.object : atomRootNode.callee;
+    }
+    if (atomRootNode?.type === "Identifier" && composerLocals.has(atomRootNode.name)) {
+      throw new Error(
+        `Thread-provider reference "${threadProviderAtom}" is shadowed by local "${atomRootNode.name}" inside composer`,
+      );
+    }
+    const guard = `${MARKER}\nconst ${THREAD_PROVIDER}=${emitThreadProviderRead(threadProviderAtom, conversation.name)},` +
       `${PROVIDER}=${THREAD_PROVIDER}??(${configVarName}.isConfigDataPending?null:${configVarName}.resolvedConfig?.model_provider),` +
       `${PROVIDER_CONFIG}=${configVarName}.isConfigDataPending?null:${configVarName}.resolvedConfig?.model_providers?.[${PROVIDER}],` +
       `${CUSTOM}=(${scope}.value.kind===\`local\`||${scope}.value.kind===\`new\`&&!${scope}.value.cloudThreadPrototype)` +
@@ -539,9 +605,18 @@ function main() {
       failed++;
     }
   }
-  if (!directories.length) console.log("  [skip] No extracted frontend bundles found");
-  else if (failed) console.error(`  [x] ${failed} platform(s) failed`);
-  else console.log(`  [ok] ${patched} bundle(s) patched`);
+  if (!directories.length) {
+    if (platform) {
+      console.error(`  [x] No extracted frontend bundles found under ${platform}/_asar/webview/assets`);
+      process.exitCode = 1;
+    } else {
+      console.log("  [skip] No extracted frontend bundles found");
+    }
+  } else if (failed) {
+    console.error(`  [x] ${failed} platform(s) failed`);
+  } else {
+    console.log(`  [ok] ${patched} bundle(s) patched`);
+  }
   if (failed) process.exitCode = 1;
 }
 

@@ -129,11 +129,11 @@ module.exports = {
       // Skip _asar (already repacked into app.asar or packed by forge for Linux).
       // For Linux: skip desktop binaries that are replaced by the exact matching
       // Linux release, plus resources that Forge rebuilds for Linux.
-      const skip = new Set(["_asar"]);
+      const skip = new Set(["_asar", ".split-webview-asar", ".repack-webview-stage"]);
       const MACOS_ONLY_FILES = new Set([
         "node", "node_repl",
         "electron.icns", "Assets.car",
-        "app.asar",
+        "app.asar", "webview.asar",
       ]);
       const MACOS_ONLY_DIRS = new Set(["native", "app.asar.unpacked", "codex-cli"]);
       const LINUX_RELEASE_FILES = new Set([

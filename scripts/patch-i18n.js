@@ -119,9 +119,11 @@ function selectedPlatforms(platform) {
 
 function locateTargets(platform) {
   const targets = [];
+  let checkedDirs = 0;
   for (const plat of selectedPlatforms(platform)) {
     const assetsDir = path.join(SRC_DIR, plat, "_asar", "webview", "assets");
     if (!fs.existsSync(assetsDir)) continue;
+    checkedDirs++;
     for (const fp of listJavaScriptFiles(assetsDir)) {
       const src = fs.readFileSync(fp, "utf-8");
       if (src.includes(FIELD_NAME) || src.includes(MARKER)) {
@@ -129,7 +131,7 @@ function locateTargets(platform) {
       }
     }
   }
-  return targets;
+  return { targets, checkedDirs };
 }
 
 function main() {
@@ -137,7 +139,16 @@ function main() {
   const isCheck = args.includes("--check");
   const platform = args.find((a) => ["mac-arm64", "mac-x64", "win", "unix"].includes(a));
 
-  const targets = locateTargets(platform);
+  const { targets, checkedDirs } = locateTargets(platform);
+
+  if (checkedDirs === 0) {
+    if (platform) {
+      console.error(`  [x] No extracted frontend bundles found under ${platform}/_asar/webview/assets`);
+      process.exit(1);
+    }
+    console.log("  [skip] No extracted frontend bundles found");
+    return;
+  }
 
   if (targets.length === 0) {
     console.log("  [skip] No files contain enable_i18n (upstream removed gate)");

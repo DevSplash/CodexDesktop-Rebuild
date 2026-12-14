@@ -286,6 +286,48 @@ function assembleOutput(resourcesDir, destDir, label) {
   console.log("   [asar extract] -> _asar/");
   execSync(`npx asar extract "${asarPath}" "${asarDest}"`);
 
+  // 1b. Upstream 26.1209.41427+ splits webview/ into a sibling webview.asar.
+  // Extract it into _asar/webview/ so all patch scripts keep seeing a single
+  // unified tree, and record a marker so build-from-upstream/prepare-src can
+  // repack both archives faithfully.
+  const webviewAsarPath = path.join(resourcesDir, "webview.asar");
+  if (fs.existsSync(webviewAsarPath)) {
+    const webviewTmp = path.join(destDir, "_webview_asar_tmp");
+    clearDir(webviewTmp);
+    console.log("   [asar extract] webview.asar -> _asar/webview/");
+    execSync(`npx asar extract "${webviewAsarPath}" "${webviewTmp}"`);
+
+    const nestedWebview = path.join(webviewTmp, "webview");
+    const targetWebview = path.join(asarDest, "webview");
+    const rootPrefix = fs.existsSync(nestedWebview) ? "webview" : "";
+    const webviewSrc = rootPrefix ? nestedWebview : webviewTmp;
+
+    if (fs.existsSync(targetWebview)) {
+      fs.rmSync(targetWebview, { recursive: true, force: true });
+    }
+    try {
+      fs.renameSync(webviewSrc, targetWebview);
+    } catch {
+      copyRecursive(webviewSrc, targetWebview);
+    }
+    if (rootPrefix) {
+      // Preserve any sibling top-level entries inside webview.asar if upstream adds them.
+      for (const entry of fs.readdirSync(webviewTmp, { withFileTypes: true })) {
+        if (entry.name === "webview") continue;
+        const s = path.join(webviewTmp, entry.name);
+        const d = path.join(asarDest, entry.name);
+        if (entry.isDirectory()) copyRecursive(s, d);
+        else if (!entry.isSymbolicLink()) fs.copyFileSync(s, d);
+      }
+    }
+    fs.rmSync(webviewTmp, { recursive: true, force: true });
+    fs.writeFileSync(
+      path.join(destDir, ".split-webview-asar"),
+      JSON.stringify({ rootPrefix }, null, 2) + "\n",
+      "utf-8",
+    );
+  }
+
   // 2. Copy app.asar.unpacked/ as-is (native modules)
   const unpackedSrc = path.join(resourcesDir, "app.asar.unpacked");
   if (fs.existsSync(unpackedSrc)) {
@@ -296,7 +338,7 @@ function assembleOutput(resourcesDir, destDir, label) {
   // 3. Copy all other resources (binaries, plugins, native, etc.)
   let extraCount = 0;
   for (const e of fs.readdirSync(resourcesDir, { withFileTypes: true })) {
-    if (e.name === "app.asar" || e.name === "app.asar.unpacked") continue;
+    if (e.name === "app.asar" || e.name === "app.asar.unpacked" || e.name === "webview.asar") continue;
     if (e.name.endsWith(".lproj")) continue;
     const s = path.join(resourcesDir, e.name);
     const d = path.join(destDir, e.name);

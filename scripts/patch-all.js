@@ -68,6 +68,11 @@ const PATCHES = [
     tier: "optional",
     description: "Keep ordinary models selectable alongside gpt-reserve",
   },
+  {
+    script: "patch-auto-continue.js",
+    tier: "optional",
+    description: "Per-thread one-shot auto-continue after quota recovery",
+  },
 ];
 
 function formatMarkdownSummary(report) {

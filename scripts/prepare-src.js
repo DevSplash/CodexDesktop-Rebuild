@@ -15,7 +15,7 @@
  */
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
+const { repackAsars } = require("./build-from-upstream");
 
 const SRC = path.join(__dirname, "..", "src");
 const PROJECT_ROOT = path.join(__dirname, "..");
@@ -64,12 +64,18 @@ function main() {
   console.log(`-- prepare-src: ${platform}`);
   console.log(`   source: ${path.relative(PROJECT_ROOT, sourceDir)}/`);
 
-  // 1. Repack _asar/ -> app.asar
-  const repackedAsar = path.join(sourceDir, "app.asar");
-  console.log("   [repack] _asar/ -> app.asar");
-  execSync(`npx asar pack "${asarContentDir}" "${repackedAsar}"`);
-  const asarSize = (fs.statSync(repackedAsar).size / 1048576).toFixed(1);
-  console.log(`   [ok] app.asar: ${asarSize} MB`);
+  // 1. Repack _asar/ -> app.asar (+ webview.asar when upstream split it).
+  //    Linux Forge builds pack flat src/ directly into app.asar, so skip unused
+  //    pre-packing on Linux.
+  if (!isLinux) {
+    const packed = repackAsars(asarContentDir, sourceDir, sourceDir);
+    const asarSize = (fs.statSync(packed.appAsarPath).size / 1048576).toFixed(1);
+    console.log(`   [ok] app.asar: ${asarSize} MB`);
+    if (packed.split && packed.webviewAsarPath) {
+      const webviewSize = (fs.statSync(packed.webviewAsarPath).size / 1048576).toFixed(1);
+      console.log(`   [ok] webview.asar: ${webviewSize} MB`);
+    }
+  }
 
   // 2. Do not mutate the desktop resource set. Forge installs the exact Linux
   // release directly into the final Resources directory.

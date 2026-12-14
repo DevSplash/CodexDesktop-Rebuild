@@ -556,8 +556,12 @@ function main() {
 
   for (const plat of platforms) {
     const { hasAssetsDir, hasBuildDir, targets } = locatePlatformTargets(plat);
-    if (!hasAssetsDir && !hasBuildDir) {
-      console.error(`  [x] [${plat}] Missing _asar/webview/assets and _asar/.vite/build`);
+    if (!hasAssetsDir || !hasBuildDir) {
+      const missing = [
+        !hasAssetsDir ? "_asar/webview/assets" : null,
+        !hasBuildDir ? "_asar/.vite/build" : null,
+      ].filter(Boolean);
+      console.error(`  [x] [${plat}] Missing ${missing.join(" and ")}`);
       failed++;
       continue;
     }

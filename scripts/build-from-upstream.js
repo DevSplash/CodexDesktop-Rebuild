@@ -12,8 +12,9 @@
  *   node scripts/build-from-upstream.js --platform win
  */
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
-const { execSync } = require("child_process");
+const { execFileSync, execSync } = require("child_process");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const SRC_DIR = path.join(PROJECT_ROOT, "src");
@@ -26,10 +27,11 @@ function clearDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function copyRecursive(src, dest) {
+function copyRecursive(src, dest, { skipNames = null } = {}) {
   fs.mkdirSync(dest, { recursive: true });
   let count = 0;
   for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    if (skipNames?.has(e.name)) continue;
     const s = path.join(src, e.name), d = path.join(dest, e.name);
     if (e.isDirectory()) { count += copyRecursive(s, d); }
     else if (e.isSymbolicLink()) {
@@ -42,6 +44,90 @@ function copyRecursive(src, dest) {
     }
   }
   return count;
+}
+
+function readSplitWebviewMetadata(platformDir) {
+  const markerPath = path.join(platformDir, ".split-webview-asar");
+  if (!fs.existsSync(markerPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(markerPath, "utf-8"));
+    return { rootPrefix: typeof parsed.rootPrefix === "string" ? parsed.rootPrefix : "webview" };
+  } catch {
+    return { rootPrefix: "webview" };
+  }
+}
+
+function defaultAsarPack(sourceDir, outFile) {
+  execSync(`npx asar pack "${sourceDir}" "${outFile}"`);
+}
+
+function repackAsars(asarDir, platformDir, resourcesDir, { packFn = defaultAsarPack } = {}) {
+  const appAsarPath = path.join(resourcesDir, "app.asar");
+  const webviewAsarPath = path.join(resourcesDir, "webview.asar");
+  const webviewDir = path.join(asarDir, "webview");
+  const stageRoot = path.join(platformDir, ".repack-webview-stage");
+  const stagedWebview = path.join(stageRoot, "webview");
+
+  // Recover if a previous interrupted repack left _asar/webview in the stage dir.
+  if (fs.existsSync(stagedWebview) && !fs.existsSync(webviewDir)) {
+    fs.renameSync(stagedWebview, webviewDir);
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
+
+  const markerMeta = readSplitWebviewMetadata(platformDir);
+  const shouldSplit =
+    Boolean(markerMeta || fs.existsSync(webviewAsarPath)) && fs.existsSync(webviewDir);
+
+  if (!shouldSplit) {
+    console.log("   [asar pack] _asar/ -> app.asar");
+    packFn(asarDir, appAsarPath);
+    return { split: false, appAsarPath, webviewAsarPath: null };
+  }
+
+  const rootPrefix = markerMeta?.rootPrefix ?? "webview";
+  fs.mkdirSync(stageRoot, { recursive: true });
+  let movedInPlace = false;
+  try {
+    try {
+      fs.renameSync(webviewDir, stagedWebview);
+      movedInPlace = true;
+    } catch {
+      movedInPlace = false;
+    }
+
+    if (movedInPlace) {
+      console.log("   [asar pack] _asar/ (app only) -> app.asar");
+      packFn(asarDir, appAsarPath);
+      console.log("   [asar pack] _asar/webview/ -> webview.asar");
+      packFn(rootPrefix === "webview" ? stageRoot : stagedWebview, webviewAsarPath);
+    } else {
+      const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "codex-repack-"));
+      try {
+        const appStage = path.join(tmpStage, "app");
+        copyRecursive(asarDir, appStage, { skipNames: new Set(["webview"]) });
+        console.log("   [asar pack] _asar/ (app only) -> app.asar");
+        packFn(appStage, appAsarPath);
+
+        console.log("   [asar pack] _asar/webview/ -> webview.asar");
+        if (rootPrefix === "webview") {
+          const webStage = path.join(tmpStage, "web");
+          copyRecursive(webviewDir, path.join(webStage, "webview"));
+          packFn(webStage, webviewAsarPath);
+        } else {
+          packFn(webviewDir, webviewAsarPath);
+        }
+      } finally {
+        fs.rmSync(tmpStage, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (movedInPlace && fs.existsSync(stagedWebview)) {
+      fs.renameSync(stagedWebview, webviewDir);
+    }
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
+
+  return { split: true, appAsarPath, webviewAsarPath };
 }
 
 // ─── macOS build ────────────────────────────────────────────────
@@ -93,15 +179,16 @@ function buildMac(platform) {
 
   const resourcesDir = path.join(outApp, "Contents", "Resources");
 
-  // 3. Repack patched ASAR
-  const asarPath = path.join(resourcesDir, "app.asar");
-  console.log("   [asar pack] _asar/ -> app.asar");
-  execSync(`npx asar pack "${asarDir}" "${asarPath}"`);
+  // 3. Repack patched ASAR(s) (handles both legacy single app.asar and split app.asar + webview.asar)
+  const packed = repackAsars(asarDir, platformDir, resourcesDir);
 
-  // 4. Update ASAR integrity hash in Info.plist
+  // 4. Update ASAR integrity hash(es) in Info.plist
   const infoPlist = path.join(outApp, "Contents", "Info.plist");
   if (fs.existsSync(infoPlist)) {
-    updateAsarIntegrity(asarPath, infoPlist);
+    updateAsarIntegrity(packed.appAsarPath, infoPlist, "Resources/app.asar");
+    if (packed.split && packed.webviewAsarPath) {
+      updateAsarIntegrity(packed.webviewAsarPath, infoPlist, "Resources/webview.asar");
+    }
   }
 
   // 5. Strip original signature + quarantine
@@ -161,21 +248,36 @@ function buildWin(platform) {
 
   const resourcesDir = path.join(outApp, "resources");
 
-  // Compute old ASAR header hash (before repack)
+  // Compute old ASAR header hash(es) (before repack)
   const asarPath = path.join(resourcesDir, "app.asar");
   const oldHash = computeAsarHeaderHash(asarPath);
-  console.log(`   [integrity] old hash: ${oldHash.slice(0, 16)}...`);
+  console.log(`   [integrity] old app.asar hash: ${oldHash.slice(0, 16)}...`);
 
-  // Repack patched ASAR
-  console.log("   [asar pack] _asar/ -> app.asar");
-  execSync(`npx asar pack "${asarDir}" "${asarPath}"`);
+  const existingWebviewAsar = path.join(resourcesDir, "webview.asar");
+  const oldWebviewHash = fs.existsSync(existingWebviewAsar)
+    ? computeAsarHeaderHash(existingWebviewAsar)
+    : null;
+  if (oldWebviewHash) {
+    console.log(`   [integrity] old webview.asar hash: ${oldWebviewHash.slice(0, 16)}...`);
+  }
 
-  // Compute new hash and patch exe
-  const newHash = computeAsarHeaderHash(asarPath);
-  console.log(`   [integrity] new hash: ${newHash.slice(0, 16)}...`);
+  // Repack patched ASAR(s)
+  const packed = repackAsars(asarDir, platformDir, resourcesDir);
+
+  // Compute new hash(es) and patch exe
+  const newHash = computeAsarHeaderHash(packed.appAsarPath);
+  console.log(`   [integrity] new app.asar hash: ${newHash.slice(0, 16)}...`);
 
   if (oldHash !== newHash) {
     patchWindowsAsarIntegrity(outApp, oldHash, newHash);
+  }
+
+  if (packed.split && packed.webviewAsarPath && oldWebviewHash) {
+    const newWebviewHash = computeAsarHeaderHash(packed.webviewAsarPath);
+    console.log(`   [integrity] new webview.asar hash: ${newWebviewHash.slice(0, 16)}...`);
+    if (oldWebviewHash !== newWebviewHash) {
+      patchWindowsAsarIntegrity(outApp, oldWebviewHash, newWebviewHash);
+    }
   }
 
   // Keep the complete CLI/helper resource set from the official MSIX. These
@@ -318,17 +420,20 @@ function patchWindowsAsarIntegrity(appDir, oldHash, newHash) {
   );
 }
 
-function updateAsarIntegrity(asarPath, infoPlistPath) {
+function updateAsarIntegrity(asarPath, infoPlistPath, resourceKey = "Resources/app.asar") {
   const newHash = computeAsarHeaderHash(asarPath);
-  execSync(`plutil -replace ElectronAsarIntegrity.Resources/app\\\\.asar.hash -string "${newHash}" "${infoPlistPath}"`, { stdio: "pipe" });
-  execSync(`plutil -replace ElectronAsarIntegrity.Resources/app\\\\.asar.algorithm -string "SHA256" "${infoPlistPath}"`, { stdio: "pipe" });
+  const escapedKey = resourceKey.replace(/\./g, "\\.");
+  const hashKeyPath = `ElectronAsarIntegrity.${escapedKey}.hash`;
+  const algoKeyPath = `ElectronAsarIntegrity.${escapedKey}.algorithm`;
+  execFileSync("plutil", ["-replace", hashKeyPath, "-string", newHash, infoPlistPath], { stdio: "pipe" });
+  execFileSync("plutil", ["-replace", algoKeyPath, "-string", "SHA256", infoPlistPath], { stdio: "pipe" });
 
   // Verify
-  const verify = execSync(`plutil -extract ElectronAsarIntegrity.Resources/app\\\\.asar.hash raw "${infoPlistPath}"`, { encoding: "utf-8" }).trim();
+  const verify = execFileSync("plutil", ["-extract", hashKeyPath, "raw", infoPlistPath], { encoding: "utf-8" }).trim();
   if (verify === newHash) {
-    console.log(`   [integrity] hash updated: ${newHash.slice(0, 16)}...`);
+    console.log(`   [integrity] ${resourceKey} hash updated: ${newHash.slice(0, 16)}...`);
   } else {
-    console.log(`   [!] integrity verify failed`);
+    throw new Error(`ASAR integrity verify failed for ${resourceKey}`);
   }
 }
 
@@ -373,4 +478,7 @@ module.exports = {
   patchExeHash,
   patchWindowsAsarIntegrity,
   readElectronFuseWire,
+  readSplitWebviewMetadata,
+  repackAsars,
+  updateAsarIntegrity,
 };

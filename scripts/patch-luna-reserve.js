@@ -234,13 +234,48 @@ function patchCurrent(source) {
     "g",
   );
   const reserveOnlyBranch = reserveOnlyBranchRe.exec(code.slice(gate.index));
-  if (!reserveOnlyBranch) {
+  let branchAbsolute = reserveOnlyBranch
+    ? { index: gate.index + reserveOnlyBranch.index, 0: reserveOnlyBranch[0] }
+    : null;
+  if (!branchAbsolute) {
+    // 26.1209.41427+ emits an `if(reserveActive){...list=rows.map(fn)}else ` block
+    // instead of a ternary expression.
+    const blockStartRe = new RegExp(`if\\(${escapeRegExp(reserveActiveVar)}\\)\\{`, "g");
+    let blockStart;
+    while ((blockStart = blockStartRe.exec(code.slice(gate.index)))) {
+      const absStart = gate.index + blockStart.index;
+      let pos = absStart + blockStart[0].length;
+      let depth = 1;
+      let quote = null;
+      while (pos < code.length && depth > 0) {
+        const ch = code[pos];
+        if (quote) {
+          if (ch === "\\") pos++;
+          else if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'" || ch === BACKTICK) {
+          quote = ch;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") {
+          depth--;
+        }
+        pos++;
+      }
+      if (depth !== 0) continue;
+      const tail = code.slice(pos, pos + 12);
+      const elseMatch = /^else(?:\s+|(?=[a-zA-Z_$]))/.exec(tail);
+      if (!elseMatch) continue;
+      const body = code.slice(absStart, pos);
+      if (body.includes(".map(") && body.includes("powerSettingIndex")) {
+        const fullEnd = pos + elseMatch[0].length;
+        branchAbsolute = { index: absStart, 0: code.slice(absStart, fullEnd) };
+        break;
+      }
+    }
+  }
+  if (!branchAbsolute) {
     return { detected: true, ok: false, reason: "reserve-only option branch not found" };
   }
-  const branchAbsolute = {
-    index: gate.index + reserveOnlyBranch.index,
-    0: reserveOnlyBranch[0],
-  };
   // This branch replaces the reasoning slider with one stop per catalog row.
   // Upstream only did that after collapsing the catalog to the Reserve model.
   // The expanded catalog must keep the normal per-model slider instead.
@@ -294,7 +329,7 @@ function patchCurrent(source) {
     },
     {
       re: new RegExp(
-        `openLabel:([^?]{0,180}?)(?:&&!${escapeRegExp(reserveActiveVar)}\\?|\\|\\|${escapeRegExp(reserveActiveVar)}\\?)`,
+        `openLabel:((?:${IDENT}\\?\\?\\()?[^?]{0,180}?)(?:&&!${escapeRegExp(reserveActiveVar)}\\?|\\|\\|${escapeRegExp(reserveActiveVar)}\\?)`,
         "g",
       ),
       replacement: (match, prefix) =>
@@ -304,8 +339,8 @@ function patchCurrent(source) {
       label: "restore the normal effort label for non-reserve selections",
     },
     {
-      re: new RegExp(`selectedLabel:${escapeRegExp(reserveActiveVar)}\\?`, "g"),
-      replacement: `selectedLabel:(${modeExpr})?`,
+      re: new RegExp(`selectedLabel:((?:${IDENT}\\?\\?\\()?)${escapeRegExp(reserveActiveVar)}\\?`, "g"),
+      replacement: (_match, prefix) => `selectedLabel:${prefix}(${modeExpr})?`,
       label: "show the selected model label instead of always showing Luna",
     },
     {
@@ -391,23 +426,39 @@ function patchCurrent(source) {
       `(${IDENT})\\[(\\d+)\\]!==${escapeRegExp(reserveActiveVar)}\\|\\|\\1\\[(\\d+)\\]!==(${IDENT})\\?\\((${IDENT})=${escapeRegExp(reserveActiveVar)}\\?\\(0,(${IDENT})\\.jsx\\)\\((${ATOM_EXPR}),\\{hostId:\\4\\}\\):void 0,\\1\\[\\2\\]=${escapeRegExp(reserveActiveVar)},\\1\\[\\3\\]=\\4,\\1\\[(\\d+)\\]=\\5\\):\\5=\\1\\[\\8\\]`,
     );
     const componentFooter = componentFooterRe.exec(code);
-    if (!componentFooter) {
-      return { detected: true, ok: false, reason: "model picker footer layout hook not found" };
+    if (componentFooter) {
+      const view = new RegExp(`menuFooter:${componentFooter[5]},menuView:(${IDENT})`).exec(
+        code.slice(componentFooter.index, componentFooter.index + 8000),
+      );
+      if (!view) {
+        return { detected: true, ok: false, reason: "model picker advanced-view state not found" };
+      }
+      const [, cache, activeSlot, hostSlot, host, result, runtime, component, valueSlot] = componentFooter;
+      const viewVar = view[1];
+      code = replaceMatch(
+        code,
+        componentFooter,
+        `${cache}[${activeSlot}]!==${reserveActiveVar}||${cache}[${hostSlot}]!==${host}||${cache}[${valueSlot}]?.[1]!==${viewVar}?(${result}=${reserveActiveVar}&&${viewVar}!==${BACKTICK}advanced${BACKTICK}?(0,${runtime}.jsx)(${component},{hostId:${host}}):void 0,${cache}[${activeSlot}]=${reserveActiveVar},${cache}[${hostSlot}]=${host},${cache}[${valueSlot}]=[${result},${viewVar}]):${result}=${cache}[${valueSlot}][0]`,
+      );
+      changes.push("hide the Reserve upsell footer while the normal model list is open");
+    } else {
+      // 26.1209.41427+ inlines the upsell footer directly in the props object
+      // adjacent to `menuView:<viewVar>`.
+      const inlineFooterRe = new RegExp(
+        `menuFooter:${escapeRegExp(reserveActiveVar)}\\?\\(0,(${IDENT})\\.jsx\\)\\((${ATOM_EXPR}),\\{hostId:(${IDENT})\\}\\):void 0,menuView:(${IDENT})`,
+      );
+      const inlineFooter = inlineFooterRe.exec(code);
+      if (!inlineFooter) {
+        return { detected: true, ok: false, reason: "model picker footer layout hook not found" };
+      }
+      const [, runtime, component, host, viewVar] = inlineFooter;
+      code = replaceMatch(
+        code,
+        inlineFooter,
+        `menuFooter:${reserveActiveVar}&&${viewVar}!==${BACKTICK}advanced${BACKTICK}?(0,${runtime}.jsx)(${component},{hostId:${host}}):void 0,menuView:${viewVar}`,
+      );
+      changes.push("hide the Reserve upsell footer while the normal model list is open");
     }
-    const view = new RegExp(`menuFooter:${componentFooter[5]},menuView:(${IDENT})`).exec(
-      code.slice(componentFooter.index, componentFooter.index + 8000),
-    );
-    if (!view) {
-      return { detected: true, ok: false, reason: "model picker advanced-view state not found" };
-    }
-    const [, cache, activeSlot, hostSlot, host, result, runtime, component, valueSlot] = componentFooter;
-    const viewVar = view[1];
-    code = replaceMatch(
-      code,
-      componentFooter,
-      `${cache}[${activeSlot}]!==${reserveActiveVar}||${cache}[${hostSlot}]!==${host}||${cache}[${valueSlot}]?.[1]!==${viewVar}?(${result}=${reserveActiveVar}&&${viewVar}!==${BACKTICK}advanced${BACKTICK}?(0,${runtime}.jsx)(${component},{hostId:${host}}):void 0,${cache}[${activeSlot}]=${reserveActiveVar},${cache}[${hostSlot}]=${host},${cache}[${valueSlot}]=[${result},${viewVar}]):${result}=${cache}[${valueSlot}][0]`,
-    );
-    changes.push("hide the Reserve upsell footer while the normal model list is open");
   }
 
   // Opening the menu stays on the compact slider. The effort control is what
@@ -466,7 +517,7 @@ function patchCurrent(source) {
   );
   const moon = execAfter(code, moonRe, gate.index);
   const optionLabelRe = new RegExp(
-    `label:\\(0,(${IDENT})\\.jsx\\)\\((${ATOM_EXPR}),\\{model:(${IDENT})\\.model,displayName:\\3\\.displayName,stripGptPrefix:!0\\}\\)`,
+    `label:(\\(0,(${IDENT})\\.jsx\\)\\((${ATOM_EXPR}),\\{model:(${IDENT})\\.model,displayName:\\4\\.displayName(?:,[^}]{0,120})?,stripGptPrefix:!0\\}\\))`,
     "g",
   );
   const optionLabels = [];
@@ -476,7 +527,7 @@ function patchCurrent(source) {
     return { detected: true, ok: false, reason: "reserve model option label hook not found" };
   }
   const optionLabel = optionLabels[0];
-  const [, labelRuntime, labelComponent, labelModel] = optionLabel;
+  const [, originalLabelJsx, labelRuntime, , labelModel] = optionLabel;
   // `optionLabel` lives in a separate Rspack module (`ModelPickerMenu`) from
   // `gate` (`ModelPicker`), where minified names like `G` can be shadowed by
   // local props (`{side:G}=e`, undefined at runtime). Never inject `reserveSelector`
@@ -484,7 +535,7 @@ function patchCurrent(source) {
   const moonChild = `(0,${labelRuntime}.jsx)(${BACKTICK}span${BACKTICK},{\"aria-hidden\":${BACKTICK}true${BACKTICK},children:${BACKTICK}🌙${BACKTICK}})`;
   const isReserveOption = `(${labelModel}.__codexLunaReserve===!0||${labelModel}.model===${BACKTICK}gpt-reserve${BACKTICK})`;
   const jsxMulti = source.includes(`${labelRuntime}.jsxs`) ? "jsxs" : "jsx";
-  const reserveLabel = `label:${isReserveOption}?(0,${labelRuntime}.${jsxMulti})(${BACKTICK}span${BACKTICK},{className:${BACKTICK}flex min-w-0 items-center gap-1${BACKTICK},children:[${moonChild},(0,${labelRuntime}.jsx)(${labelComponent},{model:${labelModel}.model,displayName:${labelModel}.displayName,stripGptPrefix:!0})]}):(0,${labelRuntime}.jsx)(${labelComponent},{model:${labelModel}.model,displayName:${labelModel}.displayName,stripGptPrefix:!0})`;
+  const reserveLabel = `label:${isReserveOption}?(0,${labelRuntime}.${jsxMulti})(${BACKTICK}span${BACKTICK},{className:${BACKTICK}flex min-w-0 items-center gap-1${BACKTICK},children:[${moonChild},${originalLabelJsx}]}):${originalLabelJsx}`;
   code = replaceMatch(code, optionLabel, reserveLabel);
   changes.push("mark the Reserve list row with the Reserve icon");
 
@@ -689,7 +740,7 @@ function hasCoreMarkers(source) {
 }
 
 const DESTRUCTURED_CORE_FORCE_RE =
-  `(\\{model:(${IDENT}),reasoningEffort:${IDENT},[^}]+\\}=${IDENT},${IDENT}=)(${IDENT})\\?(${SELECTOR_EXPR}):\\2(?=;)`;
+  `(\\{model:(${IDENT}),reasoningEffort:${IDENT}[^}]*\\}=[^;]{1,220},${IDENT}=)(${IDENT})\\?(${SELECTOR_EXPR}):\\2(?=;)`;
 
 function hasCoreCandidate(source) {
   if (source.includes(CORE_MARKER)) return true;
@@ -738,7 +789,7 @@ function patchCompactCore(source) {
     return null;
   }
   const remapRe = new RegExp(
-    `${escapeRegExp(activeVar)}&&(${IDENT})===${escapeRegExp(reserveSelector)}\\?(${IDENT}):\\1`,
+    `${escapeRegExp(activeVar)}&&(${IDENT})===${escapeRegExp(reserveSelector)}\\?(?:[^:;()]{1,120}|\\([^;()]{1,120}\\))+:\\1`,
     "g",
   );
   let remapped = 0;

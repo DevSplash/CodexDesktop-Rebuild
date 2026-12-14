@@ -3,11 +3,13 @@
  * preflight-patch.js — Lightweight upstream ASAR patch preflight verifier
  *
  * Uses HTTP Range requests against the upstream macOS arm64 ZIP to download
- * ONLY `Contents/Resources/app.asar`, streams raw-deflate decompression to disk
- * with minimal memory (~30 MB peak RAM), extracts only `package.json` and `.js`
- * bundles (skipping `node_modules`, source maps, and static media) into an
- * isolated temporary directory, runs `patch-all.js mac-arm64 --check`, and
- * guarantees complete cleanup of temporary files on exit.
+ * ONLY `Contents/Resources/app.asar` (and `Contents/Resources/webview.asar`
+ * when upstream splits webview bundles into a separate archive), streams
+ * raw-deflate decompression to disk with minimal memory (~30 MB peak RAM),
+ * extracts only `package.json` and `.js` bundles (skipping `node_modules`,
+ * source maps, and static media) into an isolated temporary directory, runs
+ * `patch-all.js mac-arm64 --check`, and guarantees complete cleanup of
+ * temporary files on exit.
  *
  * Usage:
  *   node scripts/preflight-patch.js
@@ -144,7 +146,9 @@ function findEocdOffset(buf) {
   return -1;
 }
 
-function parseCentralDirectoryForAsar(cdBuf) {
+function parseCentralDirectoryForAsars(cdBuf) {
+  let appAsar = null;
+  let webviewAsar = null;
   let pos = 0;
   while (pos + 46 <= cdBuf.length) {
     if (cdBuf.readUInt32LE(pos) !== CD_SIG) {
@@ -196,25 +200,42 @@ function parseCentralDirectoryForAsar(cdBuf) {
       }
     }
 
+    const meta = {
+      entryName,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      nameLen,
+      extraLen,
+    };
+
     if (
-      entryName === "Contents/Resources/app.asar" ||
-      entryName.endsWith("/Contents/Resources/app.asar")
+      !appAsar &&
+      (entryName === "Contents/Resources/app.asar" ||
+        entryName.endsWith("/Contents/Resources/app.asar"))
     ) {
-      return {
-        entryName,
-        compressionMethod,
-        compressedSize,
-        uncompressedSize,
-        localHeaderOffset,
-        nameLen,
-        extraLen,
-      };
+      appAsar = meta;
+    } else if (
+      !webviewAsar &&
+      (entryName === "Contents/Resources/webview.asar" ||
+        entryName.endsWith("/Contents/Resources/webview.asar"))
+    ) {
+      webviewAsar = meta;
     }
 
+    if (appAsar && webviewAsar) break;
     pos = nextPos;
   }
 
-  throw new Error("Contents/Resources/app.asar not found in ZIP Central Directory");
+  if (!appAsar) {
+    throw new Error("Contents/Resources/app.asar not found in ZIP Central Directory");
+  }
+  return { appAsar, webviewAsar };
+}
+
+function parseCentralDirectoryForAsar(cdBuf) {
+  return parseCentralDirectoryForAsars(cdBuf).appAsar;
 }
 
 async function streamInflateZipEntryToAsarFile(sourceFile, lfhOffset, entryMeta, destAsarFile) {
@@ -261,7 +282,25 @@ async function streamInflateZipEntryToAsarFile(sourceFile, lfhOffset, entryMeta,
   return actualSize;
 }
 
-async function fetchAsarFileFromRemoteZip(url, tmpDir, destAsarFile, fallbackSize = 0) {
+async function fetchRemoteZipEntry(url, totalSize, tmpDir, entryMeta, destAsarFile) {
+  const rangeStart = entryMeta.localHeaderOffset;
+  const rangeEnd = Math.min(
+    totalSize - 1,
+    rangeStart + 30 + entryMeta.nameLen + entryMeta.extraLen + entryMeta.compressedSize + 4096,
+  );
+
+  console.log(
+    `  [range] Fetching ${entryMeta.entryName} (${(entryMeta.compressedSize / 1048576).toFixed(1)} MB compressed / ${(totalSize / 1048576).toFixed(1)} MB archive)`,
+  );
+  const entryPath = path.join(tmpDir, `${path.basename(destAsarFile)}.entry.bin`);
+  curlRangeToFile(url, rangeStart, rangeEnd, entryPath);
+
+  const asarSize = await streamInflateZipEntryToAsarFile(entryPath, 0, entryMeta, destAsarFile);
+  fs.rmSync(entryPath, { force: true });
+  return asarSize;
+}
+
+async function fetchAsarFilesFromRemoteZip(url, tmpDir, destAppAsarFile, destWebviewAsarFile, fallbackSize = 0) {
   const totalSize = probeRemoteSize(url, tmpDir, fallbackSize);
   const tailLen = Math.min(totalSize, 262144);
   const tailStart = totalSize - tailLen;
@@ -307,27 +346,23 @@ async function fetchAsarFileFromRemoteZip(url, tmpDir, destAsarFile, fallbackSiz
     cdBuf = fs.readFileSync(cdPath);
   }
 
-  const entryMeta = parseCentralDirectoryForAsar(cdBuf);
-  const rangeStart = entryMeta.localHeaderOffset;
-  const rangeEnd = Math.min(
-    totalSize - 1,
-    rangeStart + 30 + entryMeta.nameLen + entryMeta.extraLen + entryMeta.compressedSize + 4096,
-  );
-
-  console.log(
-    `  [range] Fetching ${entryMeta.entryName} (${(entryMeta.compressedSize / 1048576).toFixed(1)} MB compressed / ${(totalSize / 1048576).toFixed(1)} MB archive)`,
-  );
-  const entryPath = path.join(tmpDir, "asar-entry.bin");
-  curlRangeToFile(url, rangeStart, rangeEnd, entryPath);
-
-  const asarSize = await streamInflateZipEntryToAsarFile(entryPath, 0, entryMeta, destAsarFile);
-  fs.rmSync(entryPath, { force: true });
-  return asarSize;
+  const { appAsar, webviewAsar } = parseCentralDirectoryForAsars(cdBuf);
+  const appSize = await fetchRemoteZipEntry(url, totalSize, tmpDir, appAsar, destAppAsarFile);
+  let webviewSize = 0;
+  if (webviewAsar && destWebviewAsarFile) {
+    webviewSize = await fetchRemoteZipEntry(url, totalSize, tmpDir, webviewAsar, destWebviewAsarFile);
+  }
+  return { appSize, webviewSize, hasWebviewAsar: Boolean(webviewAsar && destWebviewAsarFile) };
 }
 
-async function extractAsarFileFromLocalZip(zipFile, destAsarFile) {
+async function fetchAsarFileFromRemoteZip(url, tmpDir, destAsarFile, fallbackSize = 0) {
+  const { appSize } = await fetchAsarFilesFromRemoteZip(url, tmpDir, destAsarFile, null, fallbackSize);
+  return appSize;
+}
+
+async function extractAsarFilesFromLocalZip(zipFile, destAppAsarFile, destWebviewAsarFile) {
   const fd = fs.openSync(zipFile, "r");
-  let entryMeta;
+  let entries;
   try {
     const totalSize = fs.fstatSync(fd).size;
     const tailLen = Math.min(totalSize, 262144);
@@ -358,17 +393,36 @@ async function extractAsarFileFromLocalZip(zipFile, destAsarFile) {
 
     const cdBuf = Buffer.allocUnsafe(cdSize);
     fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
-    entryMeta = parseCentralDirectoryForAsar(cdBuf);
+    entries = parseCentralDirectoryForAsars(cdBuf);
   } finally {
     fs.closeSync(fd);
   }
 
-  return streamInflateZipEntryToAsarFile(
+  const appSize = await streamInflateZipEntryToAsarFile(
     zipFile,
-    entryMeta.localHeaderOffset,
-    entryMeta,
-    destAsarFile,
+    entries.appAsar.localHeaderOffset,
+    entries.appAsar,
+    destAppAsarFile,
   );
+  let webviewSize = 0;
+  if (entries.webviewAsar && destWebviewAsarFile) {
+    webviewSize = await streamInflateZipEntryToAsarFile(
+      zipFile,
+      entries.webviewAsar.localHeaderOffset,
+      entries.webviewAsar,
+      destWebviewAsarFile,
+    );
+  }
+  return {
+    appSize,
+    webviewSize,
+    hasWebviewAsar: Boolean(entries.webviewAsar && destWebviewAsarFile),
+  };
+}
+
+async function extractAsarFileFromLocalZip(zipFile, destAsarFile) {
+  const { appSize } = await extractAsarFilesFromLocalZip(zipFile, destAsarFile, null);
+  return appSize;
 }
 
 function shouldExtractForPatchCheck(relChild, depth) {
@@ -376,7 +430,7 @@ function shouldExtractForPatchCheck(relChild, depth) {
   return relChild.endsWith(".js");
 }
 
-function extractPatchTargetsFromAsarFile(asarFile, outDir) {
+function extractPatchTargetsFromAsarFile(asarFile, outDir, { fallbackSubdir = "" } = {}) {
   const fd = fs.openSync(asarFile, "r");
   try {
     const fileStat = fs.fstatSync(fd);
@@ -394,7 +448,8 @@ function extractPatchTargetsFromAsarFile(asarFile, outDir) {
     const headerBuf = Buffer.allocUnsafe(jsonLen);
     fs.readSync(fd, headerBuf, 0, jsonLen, 16);
     const header = JSON.parse(headerBuf.toString("utf8"));
-    const resolvedRoot = path.resolve(outDir);
+    const needsSubdir = Boolean(fallbackSubdir) && !header?.files?.[fallbackSubdir];
+    const resolvedRoot = path.resolve(needsSubdir ? path.join(outDir, fallbackSubdir) : outDir);
     let extractedCount = 0;
 
     function walkTree(node, relDir, depth) {
@@ -465,12 +520,18 @@ async function main() {
   try {
     let upstream = null;
     const asarFile = path.join(tmpDir, "app.asar");
+    const webviewAsarFile = path.join(tmpDir, "webview.asar");
     let asarSize = 0;
+    let webviewAsarSize = 0;
+    let hasWebviewAsar = false;
 
     if (opts.zipPath) {
       const absZip = path.resolve(opts.zipPath);
       console.log(`== Preflight source: local archive ${absZip} ==`);
-      asarSize = await extractAsarFileFromLocalZip(absZip, asarFile);
+      const fetched = await extractAsarFilesFromLocalZip(absZip, asarFile, webviewAsarFile);
+      asarSize = fetched.appSize;
+      webviewAsarSize = fetched.webviewSize;
+      hasWebviewAsar = fetched.hasWebviewAsar;
       upstream = { platform: "macOS-arm64", version: "local", build: "", downloadUrl: absZip };
     } else {
       let targetUrl = opts.url;
@@ -497,17 +558,35 @@ async function main() {
       }
 
       targetUrl = validateRemoteUrl(targetUrl);
-      asarSize = await fetchAsarFileFromRemoteZip(targetUrl, tmpDir, asarFile, expectedSize);
+      const fetched = await fetchAsarFilesFromRemoteZip(
+        targetUrl,
+        tmpDir,
+        asarFile,
+        webviewAsarFile,
+        expectedSize,
+      );
+      asarSize = fetched.appSize;
+      webviewAsarSize = fetched.webviewSize;
+      hasWebviewAsar = fetched.hasWebviewAsar;
     }
 
     const virtualSrcDir = path.join(tmpDir, "src");
     const asarOutDir = path.join(virtualSrcDir, "mac-arm64", "_asar");
     const fileCount = extractPatchTargetsFromAsarFile(asarFile, asarOutDir);
-    // Free disk space before spawning patch-all.js
+    // Free disk space before extracting webview.asar / spawning patch-all.js
     fs.rmSync(asarFile, { force: true });
     console.log(
       `  [asar] Extracted ${fileCount} JS/JSON patch target files from ${(asarSize / 1048576).toFixed(1)} MB app.asar`,
     );
+    if (hasWebviewAsar && fs.existsSync(webviewAsarFile)) {
+      const webviewFileCount = extractPatchTargetsFromAsarFile(webviewAsarFile, asarOutDir, {
+        fallbackSubdir: "webview",
+      });
+      fs.rmSync(webviewAsarFile, { force: true });
+      console.log(
+        `  [asar] Extracted ${webviewFileCount} JS/JSON patch target files from ${(webviewAsarSize / 1048576).toFixed(1)} MB webview.asar`,
+      );
+    }
 
     const pkgPath = path.join(asarOutDir, "package.json");
     if (fs.existsSync(pkgPath)) {
@@ -582,7 +661,10 @@ if (require.main === module) {
 
 module.exports = {
   extractAsarFileFromLocalZip,
+  extractAsarFilesFromLocalZip,
   extractPatchTargetsFromAsarFile,
   fetchAsarFileFromRemoteZip,
+  fetchAsarFilesFromRemoteZip,
   parseCentralDirectoryForAsar,
+  parseCentralDirectoryForAsars,
 };

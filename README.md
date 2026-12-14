@@ -68,13 +68,16 @@ removed; API-key login does not inherit ChatGPT Fast-mode access.
 refactors do not block releases while core safety invariants remain enforced:
 
 - **Required** (`patch-proxy-config`, `patch-windows-portable-core`, `patch-updater`, `patch-provider-quota`): must succeed or the build fails.
-- **Optional** (`patch-i18n`, `patch-copyright`, `patch-devtools`, `patch-plugin-auth`, `patch-luna-reserve`): validated atomically per script (syntax-checked with Acorn before writing); if an upstream refactor breaks an optional patch, it skips cleanly without partial writes unless `--strict` is passed.
+- **Optional** (`patch-i18n`, `patch-copyright`, `patch-devtools`, `patch-plugin-auth`, `patch-luna-reserve`, `patch-auto-continue`): validated atomically per script (syntax-checked with Acorn before writing); if an upstream refactor breaks an optional patch, it skips cleanly without partial writes unless `--strict` is passed.
+
+The optional `patch-auto-continue` patch adds a per-conversation, one-shot composer toggle that waits passively for official quota recovery (`reset_at` / `rate_limit.allowed`) and resumes automatically with the trimmed composer text (or `continue` when empty) until the current round or Goal finishes, or the user stops/pauses it.
 
 In CI (`sync.yml`), `scripts/preflight-patch.js` uses HTTP Range requests to
-fetch only `Contents/Resources/app.asar` from the upstream archive before
-launching the multi-platform build matrix, records a summary table in
-`$GITHUB_STEP_SUMMARY`, and maintains a single deduplicated `[Patch Alert]`
-GitHub Issue when any patch needs attention.
+fetch only `Contents/Resources/app.asar` (and `Contents/Resources/webview.asar`
+when upstream splits webview bundles into a separate archive) from the upstream
+archive before launching the multi-platform build matrix, records a summary
+table in `$GITHUB_STEP_SUMMARY`, and maintains a single deduplicated
+`[Patch Alert]` GitHub Issue when any patch needs attention.
 
 ## Development
 
