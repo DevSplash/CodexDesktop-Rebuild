@@ -1,33 +1,37 @@
 #!/usr/bin/env node
 /**
- * Post-build optional patch: per-conversation one-shot auto-continue after quota recovery.
+ * Post-build optional patch: per-conversation auto-continue after quota recovery.
  *
- * Adds a compact toggle in the conversation composer footer ("总是在额度恢复后继续" /
- * "Auto-continue when quota resets") scoped strictly to the current conversation and
- * automatically disarmed once its terminal condition is reached:
+ * Adds a compact persistent (in-memory, non-persisted across restarts) toggle in the
+ * conversation composer footer ("额度恢复后继续" / "Continue on reset") scoped strictly
+ * to the current conversation. It stays armed across normal completions without sending
+ * unsolicited messages, and triggers only in these cases:
  *
- * - Non-Goal mode:
- *   - If armed before quota runs out: watches the turn and disarms immediately on normal
- *     completion; if the turn fails with `usageLimitExceeded`, waits for genuine quota
- *     recovery and sends trimmed composer text (or `"continue"` if empty/whitespace),
- *     repeating across quota windows until a round completes or the user stops.
- *   - If armed while quota is already exhausted (interrupted thread, idle thread with draft,
- *     or brand-new unsent thread): waits for quota recovery and sends trimmed composer text
- *     (or `"continue"` on existing threads when empty/whitespace), then watches until done.
- *   - If armed on an already quota-interrupted thread after quota has recovered: resumes
- *     promptly with trimmed composer text (or `"continue"`).
- * - Goal mode (`threadGoal`):
- *   - Handles `usageLimited`, non-user automatic `paused` on quota exhaustion, AND upstream's
- *     native behavior where an `"active"` Goal stalls on `usageLimitExceeded`.
- *   - Resumes via `setThreadGoalStatus(..., { status: "active" })` (plus a 2.5s fallback
- *     `"continue"` kick if no turn starts, or sends trimmed composer text when present) until
- *     the Goal reaches `"complete"`, is cleared, or the user manually stops or pauses it.
- *   - Never overrides `"blocked"` (human approval/question required) or `"budgetLimited"`.
- * - Compliance:
- *   - Strictly waits for official server quota recovery (`rate_limit.allowed === true` /
- *     `account/rateLimits/updated` / `reset_at`); never spoofs or bypasses limits.
- *   - Sleeps until `reset_at` + 3-8s jitter; caps any follow-up verification to >= 15s with
- *     exponential backoff up to 120s.
+ * - Scenario 1 (Quota interruption):
+ *   - While armed, if a turn hits `usageLimitExceeded` (or a Goal enters `usageLimited` /
+ *     quota-induced `paused` / stalled `active`), waits passively for official quota recovery
+ *     and sends trimmed composer text (or `"continue"` if empty/whitespace; in Goal mode
+ *     reactivates the Goal first + 2.5s `"continue"` fallback if no turn starts).
+ *   - On normal turn completion or Goal completion, stays armed in idle watching state
+ *     without sending `"continue"`.
+ * - Scenario 2 (Already out of quota):
+ *   - If the toggle was already ON while idle, going out of quota does NOT trigger sending.
+ *   - Manually toggling OFF -> ON while already out of quota (or on an already
+ *     quota-interrupted thread) schedules one resume once quota is available.
+ * - Scenario 3 (Quota interruption + queued messages):
+ *   - Resumes the interrupted turn first (trimmed draft text or `"continue"`), then after
+ *     that turn completes, resumes any queued messages paused by the interruption so the
+ *     entire queue drains cleanly across quota windows while the toggle remains ON.
+ * - Manual stop / pause & safety:
+ *   - User manual Stop or manual Pause Goal turns the toggle OFF automatically.
+ *   - Never overrides `"blocked"` Goals (human approval/input required).
+ * - Compliance (pure passive):
+ *   - Strictly waits for official server quota recovery via Codex's own native channels
+ *     (Celcius `usage.snapshot` push, `/wham/usage` responses, `account/rateLimits/updated`
+ *     notifications, and composer `disabledReasons` unblock); never spoofs or bypasses limits.
+ *   - Zero periodic polling loops and zero `account/rateLimits/read` probes. If the server
+ *     reports an explicit `reset_at` and Codex has not yet received a post-reset update by
+ *     `reset_at + 4-9s`, triggers at most one single `rate-limit-status` cache invalidation.
  *
  * Usage:
  *   node scripts/patch-auto-continue.js [mac-arm64|mac-x64|win|unix] [--check]
@@ -51,21 +55,21 @@ function createAutoContinueController(env) {
   const cancelInterval = env && env.clearInterval ? env.clearInterval : (id) => clearInterval(id);
   const randomFn = env && env.random ? env.random : () => Math.random();
   const doc = env && "document" in env ? env.document : (typeof document !== "undefined" ? document : null);
-  const win = env && "window" in env ? env.window : (typeof window !== "undefined" ? window : null);
 
   const NEW_KEY = "__new__";
-  const MIN_PROBE_INTERVAL_MS = 15000;
-  const MAX_PROBE_BACKOFF_MS = 120000;
+  const RESET_FALLBACK_MIN_JITTER_MS = 4000;
+  const RESET_FALLBACK_JITTER_SPAN_MS = 5000;
   const DISPATCH_COOLDOWN_MS = 5000;
   const GOAL_KICK_DELAY_MS = 2500;
+  const QUEUE_RESUME_DELAY_MS = 900;
   const IMMEDIATE_RESUME_DELAY_MS = 600;
   const USER_ACTION_WINDOW_MS = 15000;
-  const MAX_NON_QUOTA_ERRORS = 3;
 
   const entries = new Map(); // key -> Entry
-  const managersByHost = new Map(); // hostId -> AppServerManager
+  const managersByHost = new Map(); // hostId -> AppServerManager | RpcAdapter
   const wrappedManagers = new WeakSet();
   const quotaByHost = new Map(); // hostId -> QuotaState
+  const goalByThread = new Map(); // conversationId -> latest threadGoal
   const usageScopes = new Set();
   const bridgesByRoot = new Map(); // rootEl -> BridgeSnapshot
   const recentUserStop = new Map(); // conversationId -> timestamp
@@ -94,9 +98,8 @@ function createAutoContinueController(env) {
         exhausted: false,
         nextResetAtMs: null,
         updatedAtMs: 0,
-        lastProbeAtMs: 0,
-        probeFailures: 0,
-        probeTimer: null,
+        resetFallbackTimer: null,
+        resetFallbackFiredForMs: null,
         composerQuotaBlocked: false,
       };
       quotaByHost.set(key, q);
@@ -134,12 +137,57 @@ function createAutoContinueController(env) {
     return Array.isArray(conv.turns) ? conv.turns : [];
   }
 
+  function disposeRpcHandle(handle) {
+    if (!handle || typeof Symbol === "undefined") return;
+    try {
+      if (typeof handle[Symbol.dispose] === "function") {
+        handle[Symbol.dispose]();
+      }
+    } catch {}
+  }
+
+  async function callRpc(target, method, ...args) {
+    if (!target || typeof target[method] !== "function") return undefined;
+    const ret = target[method](...args);
+    try {
+      return await ret;
+    } finally {
+      disposeRpcHandle(ret);
+    }
+  }
+
+  function isUsageLimitErrorInfo(info) {
+    if (!info) return false;
+    if (typeof info === "string") {
+      const s = info.toLowerCase();
+      return (
+        s === "usagelimitexceeded" ||
+        s === "usage_limit_exceeded" ||
+        s === "work_usage_limit_exceeded" ||
+        s === "usage_limit" ||
+        s === "model_cap_exceeded" ||
+        s === "chat_workspace_spend_limit_reached"
+      );
+    }
+    if (typeof info === "object") {
+      return isUsageLimitErrorInfo(info.type || info.code || info.kind || info.error_code);
+    }
+    return false;
+  }
+
   function hasQuotaErrorItem(turn) {
     if (!turn) return false;
-    if (turn.error?.codexErrorInfo === "usageLimitExceeded") return true;
+    if (isUsageLimitErrorInfo(turn.error?.codexErrorInfo)) return true;
+    if (turn.status === "failed" && turn.error && isQuotaErrorObject(turn.error)) return true;
     if (Array.isArray(turn.items)) {
       return turn.items.some(
-        (it) => it && it.type === "error" && it.errorInfo === "usageLimitExceeded" && !it.willRetry,
+        (it) =>
+          it &&
+          (it.type === "error" || it.type === "system-error") &&
+          !it.willRetry &&
+          (isUsageLimitErrorInfo(it.errorInfo) ||
+            isUsageLimitErrorInfo(it.codexErrorInfo) ||
+            isQuotaErrorObject(it)),
       );
     }
     return false;
@@ -154,10 +202,118 @@ function createAutoContinueController(env) {
     return hasQuotaErrorItem(last);
   }
 
+  function isBridgeLastTurnQuotaError(bridge) {
+    if (!bridge) return false;
+    if (bridge.lastTurnStatus === "inProgress" || bridge.lastTurnStatus === "completed") {
+      return false;
+    }
+    if (!bridge.lastTurnError) return false;
+    return (
+      isUsageLimitErrorInfo(bridge.lastTurnError?.codexErrorInfo) ||
+      isQuotaErrorObject(bridge.lastTurnError)
+    );
+  }
+
   function isTurnInProgress(conv, bridge) {
     if (bridge && bridge.isResponseInProgress) return true;
+    if (conv && conv._execState && conv._execState.inProgress) return true;
+    if (
+      conv &&
+      Array.isArray(conv.unconfirmedTurnSubmissions) &&
+      conv.unconfirmedTurnSubmissions.some((u) => u && u.terminal !== true)
+    ) {
+      return true;
+    }
+    if (
+      conv &&
+      conv.resumeState === "needs_resume" &&
+      conv.threadRuntimeStatus?.type === "active"
+    ) {
+      return true;
+    }
     const turns = getTurns(conv);
     return turns.some((t) => t && t.status === "inProgress");
+  }
+
+  function getSyncConversation(mgr, convId) {
+    if (!mgr || mgr.isRpc || !convId || typeof mgr.getConversation !== "function") return null;
+    try {
+      const conv = mgr.getConversation(convId);
+      if (!conv || typeof conv.then === "function") return null;
+      if (conv.threadGoal) goalByThread.set(convId, conv.threadGoal);
+      return conv;
+    } catch {
+      return null;
+    }
+  }
+
+  async function readConversation(mgr, convId) {
+    if (!mgr || !convId) return null;
+    if (!mgr.isRpc) {
+      return getSyncConversation(mgr, convId);
+    }
+    try {
+      const conv = await callRpc(mgr.rpc, "getConversation", convId);
+      if (conv && typeof conv === "object") {
+        if (conv.threadGoal) goalByThread.set(convId, conv.threadGoal);
+        else goalByThread.delete(convId);
+        return conv;
+      }
+    } catch {}
+    try {
+      const execState = await callRpc(mgr.rpc, "getThreadExecutionState", convId);
+      if (execState && typeof execState === "object") {
+        return {
+          id: convId,
+          threadGoal: goalByThread.get(convId) || null,
+          turns: [],
+          _execState: execState,
+        };
+      }
+    } catch {}
+    return null;
+  }
+
+  function syncCachedUsageFromScope(hostId, scope, minUpdatedAtMs = 0) {
+    if (!scope || typeof scope !== "object") return false;
+    const qc = scope.queryClient;
+    if (!qc || typeof qc.getQueriesData !== "function") return false;
+    try {
+      const rows = qc.getQueriesData({ queryKey: ["rate-limit-status"] });
+      if (!Array.isArray(rows) || rows.length === 0) return false;
+      let bestData = null;
+      let bestUpdatedAt = -1;
+      for (const pair of rows) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const [qk, data] = pair;
+        if (Array.isArray(qk) && qk[1] === "image-generation") continue;
+        if (!data || typeof data !== "object" || !("rate_limit" in data)) continue;
+        const state = typeof qc.getQueryState === "function" ? qc.getQueryState(qk) : null;
+        const updatedAt = typeof state?.dataUpdatedAt === "number" ? state.dataUpdatedAt : 0;
+        if (minUpdatedAtMs > 0 && updatedAt < minUpdatedAtMs) continue;
+        if (updatedAt >= bestUpdatedAt) {
+          bestUpdatedAt = updatedAt;
+          bestData = data;
+        }
+      }
+      if (!bestData) return false;
+      const parsed = parseWhamUsagePayload(bestData);
+      if (parsed) {
+        applyQuotaUpdate(hostId || "local", parsed);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function syncCachedUsageForHost(hostId) {
+    const key = hostId || "local";
+    const mgr = managersByHost.get(key) || managersByHost.get("local");
+    if (mgr?.scope && syncCachedUsageFromScope(key, mgr.scope)) return true;
+    for (const scope of usageScopes) {
+      if (syncCachedUsageFromScope(key, scope)) return true;
+    }
+    return false;
   }
 
   function hasActiveGoalObject(conv) {
@@ -263,20 +419,125 @@ function createAutoContinueController(env) {
       cancelTimeout(entry.submitRetryTimer);
       entry.submitRetryTimer = null;
     }
+    if (entry.queueResumeTimer != null) {
+      cancelTimeout(entry.queueResumeTimer);
+      entry.queueResumeTimer = null;
+    }
   }
 
-  function clearProbeTimerIfIdle(hostId) {
+  function getPausedQueuedMessages(bridge) {
+    const msgs = bridge?.queuedMessageList?.messages;
+    if (!Array.isArray(msgs) || msgs.length === 0) return [];
+    return msgs.filter(
+      (m) => m && typeof m.pausedReason === "string" && m.pausedReason.trim().length > 0,
+    );
+  }
+
+  function hasQuotaOrInterruptedPausedQueue(bridge) {
+    const paused = getPausedQueuedMessages(bridge);
+    return paused.some(
+      (m) => m.pausedReason === "interrupted" || isQuotaErrorObject(m.pausedReason),
+    );
+  }
+
+  async function resumePausedQueue(entry) {
+    if (!entry || entry.key === NEW_KEY || entries.get(entry.key) !== entry) return false;
+    const convId = entry.key;
+    const hostKey = entry.hostId || "local";
+    if (isHostQuotaExhausted(hostKey)) {
+      entry.state = "waiting_quota";
+      entry.resumeQueueAfterTurn = true;
+      scheduleOneShotResetFallback(hostKey);
+      notifyListeners();
+      return false;
+    }
+
+    const mgr = managersByHost.get(hostKey) || managersByHost.get("local");
+    const conv = mgr ? await readConversation(mgr, convId) : null;
+    if (entries.get(convId) !== entry) return false;
+    const bridge = findBridgeForKey(convId);
+    if (isTurnInProgress(conv, bridge)) return false;
+
+    const paused = getPausedQueuedMessages(bridge);
+    const actions = bridge?.queuedMessageList?.actions;
+
+    // 1. Interrupted-paused queued messages (works via composer queue actions)
+    if (paused.some((m) => m.pausedReason === "interrupted")) {
+      if (actions && typeof actions.resumeInterruptedSteers === "function") {
+        try {
+          await actions.resumeInterruptedSteers();
+          return true;
+        } catch {}
+      }
+    }
+
+    // 2. Head paused queued message (e.g. paused by quota/replayAdmission error)
+    const headPaused = paused[0] || null;
+    if (
+      headPaused &&
+      (entry.resumeQueueAfterTurn ||
+        headPaused.pausedReason === "interrupted" ||
+        isQuotaErrorObject(headPaused.pausedReason)) &&
+      actions &&
+      typeof actions.start === "function" &&
+      bridge?.queuedFollowUpSubmission
+    ) {
+      const scope = mgr?.scope || [...usageScopes][0] || null;
+      try {
+        await actions.start({
+          scope,
+          conversationId: convId,
+          executionHostId: hostKey,
+          messageId: headPaused.id,
+          submission: bridge.queuedFollowUpSubmission,
+        });
+        return true;
+      } catch (err) {
+        if (isQuotaErrorObject(err)) {
+          applyQuotaUpdate(hostKey, { exhausted: true, nextResetAtMs: null });
+          entry.state = "waiting_quota";
+          entry.resumeQueueAfterTurn = true;
+          scheduleOneShotResetFallback(hostKey);
+          notifyListeners();
+        }
+        return false;
+      }
+    }
+
+    // 3. Background tab fallback (no mounted composer bridge): resume interrupted steers via RPC
+    if (!bridge && entry.resumeQueueAfterTurn && mgr && typeof mgr.resumeInterruptedQueuedMessages === "function") {
+      try {
+        await mgr.resumeInterruptedQueuedMessages(convId);
+        return true;
+      } catch {}
+    }
+
+    if (paused.length === 0) {
+      entry.resumeQueueAfterTurn = false;
+    }
+    return false;
+  }
+
+  function scheduleQueueResume(entry) {
+    if (!entry || entry.key === NEW_KEY || entries.get(entry.key) !== entry) return;
+    if (entry.queueResumeTimer != null) return;
+    entry.queueResumeTimer = scheduleTimeout(() => {
+      entry.queueResumeTimer = null;
+      resumePausedQueue(entry);
+    }, QUEUE_RESUME_DELAY_MS);
+  }
+
+  function clearResetFallbackIfIdle(hostId) {
     const key = hostId || "local";
     const hasWaiting = [...entries.values()].some(
       (e) => (e.hostId || "local") === key && e.state === "waiting_quota",
     );
     if (!hasWaiting) {
       const q = getQuotaState(key);
-      if (q.probeTimer != null) {
-        cancelTimeout(q.probeTimer);
-        q.probeTimer = null;
+      if (q.resetFallbackTimer != null) {
+        cancelTimeout(q.resetFallbackTimer);
+        q.resetFallbackTimer = null;
       }
-      q.probeFailures = 0;
     }
   }
 
@@ -285,7 +546,7 @@ function createAutoContinueController(env) {
     if (!entry) return false;
     clearEntryTimers(entry);
     entries.delete(key);
-    clearProbeTimerIfIdle(entry.hostId);
+    clearResetFallbackIfIdle(entry.hostId);
     notifyListeners();
     return true;
   }
@@ -334,6 +595,10 @@ function createAutoContinueController(env) {
     const exhausted = overageLimited || (!hasCredits && primaryLimited);
 
     const resetCandidates = [];
+    if (overageLimited) {
+      const spendReset = normalizeEpochMs(payload.spend_control?.individual_limit?.reset_at);
+      if (spendReset) resetCandidates.push(spendReset);
+    }
     if (rl) {
       const p = extractResetMsFromWhamWindow(rl.primary_window, nowMs);
       const s = extractResetMsFromWhamWindow(rl.secondary_window, nowMs);
@@ -346,6 +611,16 @@ function createAutoContinueController(env) {
       if (resetCandidates.length === 0) {
         if (p) resetCandidates.push(p);
         if (s) resetCandidates.push(s);
+      }
+    }
+    if (resetCandidates.length === 0 && Array.isArray(payload.additional_rate_limits)) {
+      for (const extra of payload.additional_rate_limits) {
+        const erl = extra?.rate_limit;
+        if (!erl || (erl.allowed !== false && erl.limit_reached !== true)) continue;
+        const ep = extractResetMsFromWhamWindow(erl.primary_window, nowMs);
+        const es = extractResetMsFromWhamWindow(erl.secondary_window, nowMs);
+        if (ep) resetCandidates.push(ep);
+        if (es) resetCandidates.push(es);
       }
     }
     // Choose the latest reset among exhausted windows (both primary and secondary must allow).
@@ -378,6 +653,10 @@ function createAutoContinueController(env) {
     const resets = (exhaustedWindows.length > 0 ? exhaustedWindows : windows)
       .map((w) => normalizeEpochMs(w.resetsAt))
       .filter(Boolean);
+    if (spendReached) {
+      const indReset = normalizeEpochMs(rl.individualLimit?.resetsAt);
+      if (indReset) resets.push(indReset);
+    }
     const nextResetAtMs = resets.length > 0 ? Math.max(...resets) : null;
     return { exhausted, nextResetAtMs };
   }
@@ -386,25 +665,27 @@ function createAutoContinueController(env) {
     if (!parsed) return;
     const key = hostId || "local";
     const q = getQuotaState(key);
-    const wasExhausted = isHostQuotaExhausted(key);
     q.exhausted = Boolean(parsed.exhausted);
     if (!q.exhausted) {
       q.composerQuotaBlocked = false;
       q.nextResetAtMs = null;
-      q.probeFailures = 0;
-      if (q.probeTimer != null) {
-        cancelTimeout(q.probeTimer);
-        q.probeTimer = null;
+      q.resetFallbackFiredForMs = null;
+      if (q.resetFallbackTimer != null) {
+        cancelTimeout(q.resetFallbackTimer);
+        q.resetFallbackTimer = null;
       }
     } else if (parsed.nextResetAtMs) {
+      if (q.nextResetAtMs !== parsed.nextResetAtMs) {
+        q.resetFallbackFiredForMs = null;
+      }
       q.nextResetAtMs = parsed.nextResetAtMs;
     }
     q.updatedAtMs = clockNow();
 
     if (!q.exhausted) {
       evaluateWaitingEntries(key);
-    } else if (!wasExhausted || q.probeTimer == null) {
-      scheduleQuotaProbe(key);
+    } else {
+      scheduleOneShotResetFallback(key);
     }
     notifyListeners();
   }
@@ -422,99 +703,70 @@ function createAutoContinueController(env) {
     if (parsed) applyQuotaUpdate(hostId || "local", parsed);
   }
 
-  function scheduleQuotaProbe(hostId) {
+  // Strictly passive: zero periodic polling loops. Only if the server provided an
+  // explicit `reset_at` in the future and Codex's own push/query channel still has
+  // not delivered a post-reset update by `reset_at + 4-9s`, trigger a single native
+  // `rate-limit-status` cache invalidation once for that reset window.
+  function scheduleOneShotResetFallback(hostId) {
     const key = hostId || "local";
     const hasWaiting = [...entries.values()].some(
       (e) => (e.hostId || "local") === key && e.state === "waiting_quota",
     );
     if (!hasWaiting) {
-      clearProbeTimerIfIdle(key);
+      clearResetFallbackIfIdle(key);
       return;
     }
 
     const q = getQuotaState(key);
-    if (q.probeTimer != null) {
-      cancelTimeout(q.probeTimer);
-      q.probeTimer = null;
+    const resetAt = q.nextResetAtMs;
+    if (!resetAt || q.resetFallbackFiredForMs === resetAt) {
+      return;
     }
 
     const nowMs = clockNow();
-    let delayMs;
-    if (q.nextResetAtMs && q.nextResetAtMs > nowMs) {
-      // Passive sleep until official server reset time + 3-8s polite jitter.
-      const jitterMs = 3000 + Math.floor(randomFn() * 5000);
-      delayMs = Math.max(MIN_PROBE_INTERVAL_MS, q.nextResetAtMs - nowMs + jitterMs);
-    } else {
-      // Capped exponential backoff (15s -> 30s -> 60s -> 120s) with small jitter.
-      const backoff = Math.min(
-        MAX_PROBE_BACKOFF_MS,
-        MIN_PROBE_INTERVAL_MS * Math.pow(2, Math.min(q.probeFailures, 4)),
+    if (resetAt <= nowMs) {
+      return;
+    }
+
+    if (q.resetFallbackTimer != null) {
+      cancelTimeout(q.resetFallbackTimer);
+      q.resetFallbackTimer = null;
+    }
+
+    const jitterMs =
+      RESET_FALLBACK_MIN_JITTER_MS + Math.floor(randomFn() * RESET_FALLBACK_JITTER_SPAN_MS);
+    const delayMs = Math.max(RESET_FALLBACK_MIN_JITTER_MS, resetAt - nowMs + jitterMs);
+
+    q.resetFallbackTimer = scheduleTimeout(async () => {
+      q.resetFallbackTimer = null;
+      if (q.resetFallbackFiredForMs === resetAt) return;
+      const stillWaiting = [...entries.values()].some(
+        (e) => (e.hostId || "local") === key && e.state === "waiting_quota",
       );
-      const sinceLast = q.lastProbeAtMs ? nowMs - q.lastProbeAtMs : MIN_PROBE_INTERVAL_MS;
-      const minRemaining = Math.max(0, MIN_PROBE_INTERVAL_MS - sinceLast);
-      delayMs = Math.max(backoff, minRemaining) + Math.floor(randomFn() * 2000);
-    }
-
-    q.probeTimer = scheduleTimeout(() => {
-      q.probeTimer = null;
-      runQuotaProbe(key);
+      if (!stillWaiting || !isHostQuotaExhausted(key)) return;
+      if (q.updatedAtMs >= resetAt) return;
+      q.resetFallbackFiredForMs = resetAt;
+      const triggerMs = clockNow();
+      for (const scope of usageScopes) {
+        try {
+          if (scope?.queryClient?.invalidateQueries) {
+            await scope.queryClient.invalidateQueries({ queryKey: ["rate-limit-status"] });
+            syncCachedUsageFromScope(key, scope, triggerMs);
+          }
+        } catch {}
+      }
     }, delayMs);
-  }
-
-  async function runQuotaProbe(hostId) {
-    const key = hostId || "local";
-    const hasWaiting = [...entries.values()].some(
-      (e) => (e.hostId || "local") === key && e.state === "waiting_quota",
-    );
-    if (!hasWaiting) return;
-
-    const q = getQuotaState(key);
-    const nowMs = clockNow();
-    if (q.lastProbeAtMs && nowMs - q.lastProbeAtMs < MIN_PROBE_INTERVAL_MS - 500) {
-      scheduleQuotaProbe(key);
-      return;
-    }
-    q.lastProbeAtMs = nowMs;
-
-    let invalidated = false;
-    for (const scope of usageScopes) {
-      try {
-        if (scope?.queryClient?.invalidateQueries) {
-          invalidated = true;
-          await scope.queryClient.invalidateQueries({ queryKey: ["rate-limit-status"] });
-        }
-      } catch {}
-    }
-
-    const mgr = managersByHost.get(key);
-    if (mgr && typeof mgr.sendRequest === "function") {
-      try {
-        const res = await mgr.sendRequest("account/rateLimits/read", {
-          excludeResetCreditDetails: true,
-        });
-        if (res) observeRateLimits(key, res);
-      } catch {
-        // Ignore transient probe errors; backoff below will reschedule politely.
-      }
-    }
-
-    if (isHostQuotaExhausted(key)) {
-      // If reset_at passed and server still reports limited, back off cleanly.
-      if (!q.nextResetAtMs || q.nextResetAtMs <= clockNow()) {
-        q.probeFailures = Math.min(q.probeFailures + 1, 6);
-      }
-      scheduleQuotaProbe(key);
-    } else if (!invalidated) {
-      evaluateWaitingEntries(key);
-    }
   }
 
   function isQuotaErrorObject(err) {
     if (!err) return false;
-    if (err.codexErrorInfo === "usageLimitExceeded") return true;
-    const msg = String(err.message || err).toLowerCase();
+    if (isUsageLimitErrorInfo(err.codexErrorInfo) || isUsageLimitErrorInfo(err.errorInfo)) {
+      return true;
+    }
+    const msg = String(err.message || err.content || err).toLowerCase();
     return (
       msg.includes("usagelimitexceeded") ||
+      msg.includes("usage_limit_exceeded") ||
       msg.includes("usage limit") ||
       msg.includes("rate limit") ||
       msg.includes("429")
@@ -563,7 +815,7 @@ function createAutoContinueController(env) {
     const hostKey = entry.hostId || "local";
     if (isHostQuotaExhausted(hostKey)) {
       entry.state = "waiting_quota";
-      scheduleQuotaProbe(hostKey);
+      scheduleOneShotResetFallback(hostKey);
       notifyListeners();
       return;
     }
@@ -584,7 +836,10 @@ function createAutoContinueController(env) {
         const bridge = findBridgeForKey(NEW_KEY);
         const trimmed = getDraftText(NEW_KEY);
         if (!trimmed) {
-          disarm(NEW_KEY);
+          // Stay armed in idle watching state; never send "continue" on a blank new chat.
+          entry.state = "watching";
+          entry.dispatchAttempts = 0;
+          notifyListeners();
           return;
         }
         if (!bridge) {
@@ -605,17 +860,10 @@ function createAutoContinueController(env) {
           }, 15000);
           return;
         }
-        // Native Send button may still be updating from React query refresh; retry briefly.
+        // Native Send button may still be updating from React render; retry local DOM check briefly.
         // Reset lastDispatchAt because nothing was actually submitted yet.
         entry.lastDispatchAt = 0;
         entry.dispatchAttempts += 1;
-        if (entry.dispatchAttempts === 1) {
-          for (const scope of usageScopes) {
-            try {
-              scope?.queryClient?.invalidateQueries?.({ queryKey: ["rate-limit-status"] });
-            } catch {}
-          }
-        }
         if (entry.dispatchAttempts <= 8) {
           entry.state = "waiting_quota";
           entry.submitRetryTimer = scheduleTimeout(() => {
@@ -625,10 +873,10 @@ function createAutoContinueController(env) {
           notifyListeners();
           return;
         }
-        // Still disabled after 4s; fall back to normal quota wait.
+        // Still disabled after 4s; fall back passively to waiting for native unblock.
         entry.dispatchAttempts = 0;
         entry.state = "waiting_quota";
-        scheduleQuotaProbe(hostKey);
+        scheduleOneShotResetFallback(hostKey);
         notifyListeners();
         return;
       }
@@ -638,22 +886,33 @@ function createAutoContinueController(env) {
       const mgr = managersByHost.get(hostKey) || managersByHost.get("local");
       if (!mgr) {
         entry.state = "waiting_quota";
-        scheduleQuotaProbe(hostKey);
+        scheduleOneShotResetFallback(hostKey);
         notifyListeners();
         return;
       }
 
-      const conv = typeof mgr.getConversation === "function" ? mgr.getConversation(convId) : null;
+      const conv = await readConversation(mgr, convId);
+      if (entries.get(convId) !== entry) return;
       const bridge = findBridgeForKey(convId);
-      const goal = conv?.threadGoal || null;
+      const goal = conv?.threadGoal || goalByThread.get(convId) || null;
 
       // Refresh mode from live conversation
-      if (goal && goal.status === "complete") {
-        disarm(convId);
+      if (goal && goal.status === "budgetLimited") {
+        // Persistent toggle: never bypass budget limit; settle cleanly to watching.
+        entry.mode = "normal";
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        entry.resumeQueueAfterTurn = false;
+        notifyListeners();
         return;
       }
-      if (goal && goal.status === "budgetLimited") {
-        disarm(convId);
+      if (goal && goal.status === "complete" && entry.mode === "goal") {
+        // Goal finished before we dispatched -> settle cleanly to watching without sending "continue".
+        entry.mode = "normal";
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        entry.resumeQueueAfterTurn = false;
+        notifyListeners();
         return;
       }
       if (goal && goal.status === "blocked") {
@@ -664,7 +923,9 @@ function createAutoContinueController(env) {
         return;
       }
 
-      const inGoalMode = Boolean(goal && goal.status !== "complete");
+      const inGoalMode = Boolean(
+        goal && goal.status && goal.status !== "complete" && goal.status !== "budgetLimited",
+      );
       entry.mode = inGoalMode ? "goal" : "normal";
 
       if (isTurnInProgress(conv, bridge)) {
@@ -676,6 +937,9 @@ function createAutoContinueController(env) {
       }
 
       const trimmed = getDraftText(convId);
+      const lastTurnQuotaErr =
+        isLastTurnQuotaError(conv) || isBridgeLastTurnQuotaError(bridge);
+      const hasPausedQueue = getPausedQueuedMessages(bridge).length > 0;
 
       if (inGoalMode) {
         if (trimmed.length > 0) {
@@ -696,6 +960,7 @@ function createAutoContinueController(env) {
           entry.hadTurnWhileArmed = true;
           entry.hadQuotaError = false;
           entry.dispatchAttempts = 0;
+          if (hasPausedQueue) entry.resumeQueueAfterTurn = true;
           notifyListeners();
           return;
         }
@@ -710,6 +975,7 @@ function createAutoContinueController(env) {
         entry.state = "watching";
         entry.hadQuotaError = false;
         entry.dispatchAttempts = 0;
+        if (hasPausedQueue) entry.resumeQueueAfterTurn = true;
         notifyListeners();
 
         // Handle upstream's native quirk where active Goal stays idle after quota pause:
@@ -719,9 +985,12 @@ function createAutoContinueController(env) {
           if (entries.get(convId) !== entry) return;
           if (entry.state !== "watching") return;
           if (isHostQuotaExhausted(hostKey)) return;
-          const liveConv = typeof mgr.getConversation === "function" ? mgr.getConversation(convId) : null;
+          const liveConv = await readConversation(mgr, convId);
+          if (entries.get(convId) !== entry) return;
+          if (entry.state !== "watching") return;
+          if (isHostQuotaExhausted(hostKey)) return;
           const liveBridge = findBridgeForKey(convId);
-          const liveGoal = liveConv?.threadGoal;
+          const liveGoal = liveConv?.threadGoal || goalByThread.get(convId) || null;
           if (!liveGoal || liveGoal.status !== "active") return;
           if (isTurnInProgress(liveConv, liveBridge)) return;
           try {
@@ -732,7 +1001,7 @@ function createAutoContinueController(env) {
               applyQuotaUpdate(hostKey, { exhausted: true, nextResetAtMs: null });
               entry.state = "waiting_quota";
               entry.hadQuotaError = true;
-              scheduleQuotaProbe(hostKey);
+              scheduleOneShotResetFallback(hostKey);
               notifyListeners();
             }
           }
@@ -749,8 +1018,23 @@ function createAutoContinueController(env) {
         } else {
           entry.lastDraftText = "";
         }
+        if (hasPausedQueue || entry.hadQuotaError || lastTurnQuotaErr) {
+          entry.resumeQueueAfterTurn = true;
+        }
+      } else if (!entry.hadQuotaError && !lastTurnQuotaErr && hasQuotaOrInterruptedPausedQueue(bridge)) {
+        // No interrupted active turn, only paused queued messages -> resume the queue directly.
+        entry.resumeQueueAfterTurn = true;
+        entry.state = "watching";
+        entry.dispatchAttempts = 0;
+        notifyListeners();
+        await resumePausedQueue(entry);
+        return;
       } else {
         await mgr.sendFollowUpMessage(convId, { prompt: "continue" });
+        // After finishing the interrupted turn, drain any paused queued messages automatically.
+        if (hasPausedQueue || entry.hadQuotaError || lastTurnQuotaErr) {
+          entry.resumeQueueAfterTurn = true;
+        }
       }
       entry.state = "watching";
       entry.hadTurnWhileArmed = true;
@@ -763,36 +1047,162 @@ function createAutoContinueController(env) {
         applyQuotaUpdate(hostKey, { exhausted: true, nextResetAtMs: null });
         entry.state = "waiting_quota";
         entry.hadQuotaError = true;
-        scheduleQuotaProbe(hostKey);
+        scheduleOneShotResetFallback(hostKey);
+        notifyListeners();
       } else {
-        entry.dispatchAttempts += 1;
-        if (entry.dispatchAttempts >= MAX_NON_QUOTA_ERRORS) {
-          disarm(entry.key);
-          return;
-        }
-        entry.state = "waiting_quota";
-        scheduleQuotaProbe(hostKey);
+        // Non-quota failure -> settle cleanly back to watching instead of polling.
+        clearEntryTimers(entry);
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        entry.resumeQueueAfterTurn = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  async function hydrateArmedEntry(entry) {
+    if (!entry || entry.key === NEW_KEY || entries.get(entry.key) !== entry) return;
+    const convId = entry.key;
+    const hostKey = entry.hostId || "local";
+    const mgr = managersByHost.get(hostKey) || managersByHost.get("local");
+
+    const qBefore = getQuotaState(hostKey);
+    if (qBefore.updatedAtMs === 0) {
+      syncCachedUsageForHost(hostKey);
+    }
+
+    const conv = mgr ? await readConversation(mgr, convId) : null;
+    if (entries.get(convId) !== entry) return;
+    entry.hydratedOnce = true;
+    if (entry.state === "dispatching") return;
+
+    const bridge = findBridgeForKey(convId);
+    const goal = conv?.threadGoal || goalByThread.get(convId) || null;
+
+    if (goal && goal.status === "budgetLimited") {
+      entry.mode = "normal";
+      clearEntryTimers(entry);
+      entry.state = "watching";
+      notifyListeners();
+      return;
+    }
+    if (goal && goal.status === "blocked") {
+      entry.mode = "goal";
+      clearEntryTimers(entry);
+      entry.state = "watching";
+      notifyListeners();
+      return;
+    }
+
+    const inGoalMode = Boolean(
+      goal && goal.status && goal.status !== "complete" && goal.status !== "budgetLimited",
+    );
+    entry.mode = inGoalMode ? "goal" : "normal";
+
+    const running = isTurnInProgress(conv, bridge);
+    if (running) {
+      entry.hadTurnWhileArmed = true;
+      if (entry.state === "waiting_quota" && !entry.hadQuotaError && !isHostQuotaExhausted(hostKey)) {
+        clearEntryTimers(entry);
+        entry.state = "watching";
       }
       notifyListeners();
+      return;
     }
+
+    const lastTurnQuotaErr =
+      isLastTurnQuotaError(conv) || isBridgeLastTurnQuotaError(bridge);
+    const pausedQueue = hasQuotaOrInterruptedPausedQueue(bridge);
+    const quotaOut =
+      isHostQuotaExhausted(hostKey) ||
+      Boolean(bridge && isQuotaReasonString(bridge.disabledReasons));
+
+    if (inGoalMode) {
+      if (goal.status === "usageLimited") {
+        entry.hadQuotaError = true;
+        entry.state = "waiting_quota";
+        if (quotaOut) {
+          if (entry.immediateResumeTimer != null) {
+            cancelTimeout(entry.immediateResumeTimer);
+            entry.immediateResumeTimer = null;
+          }
+          scheduleOneShotResetFallback(hostKey);
+        } else if (entry.immediateResumeTimer == null) {
+          entry.immediateResumeTimer = scheduleTimeout(() => {
+            entry.immediateResumeTimer = null;
+            dispatchEntry(entry);
+          }, IMMEDIATE_RESUME_DELAY_MS);
+        }
+      } else if (goal.status === "paused" || goal.status === "active") {
+        if (quotaOut) {
+          entry.hadQuotaError = true;
+          entry.state = "waiting_quota";
+          if (entry.immediateResumeTimer != null) {
+            cancelTimeout(entry.immediateResumeTimer);
+            entry.immediateResumeTimer = null;
+          }
+          scheduleOneShotResetFallback(hostKey);
+        } else if (lastTurnQuotaErr) {
+          entry.hadQuotaError = true;
+          entry.state = "waiting_quota";
+          if (entry.immediateResumeTimer == null) {
+            entry.immediateResumeTimer = scheduleTimeout(() => {
+              entry.immediateResumeTimer = null;
+              dispatchEntry(entry);
+            }, IMMEDIATE_RESUME_DELAY_MS);
+          }
+        }
+      }
+      notifyListeners();
+      return;
+    }
+
+    // Non-Goal mode (explicit manual Off -> On)
+    if (quotaOut) {
+      entry.state = "waiting_quota";
+      if (lastTurnQuotaErr) entry.hadQuotaError = true;
+      if (pausedQueue) entry.resumeQueueAfterTurn = true;
+      if (entry.immediateResumeTimer != null) {
+        cancelTimeout(entry.immediateResumeTimer);
+        entry.immediateResumeTimer = null;
+      }
+      scheduleOneShotResetFallback(hostKey);
+    } else if (lastTurnQuotaErr || pausedQueue) {
+      if (lastTurnQuotaErr) entry.hadQuotaError = true;
+      if (pausedQueue) entry.resumeQueueAfterTurn = true;
+      entry.state = "waiting_quota";
+      if (entry.immediateResumeTimer == null) {
+        entry.immediateResumeTimer = scheduleTimeout(() => {
+          entry.immediateResumeTimer = null;
+          dispatchEntry(entry);
+        }, IMMEDIATE_RESUME_DELAY_MS);
+      }
+    }
+    notifyListeners();
   }
 
   function arm(conversationId, hostId) {
     const key = conversationId || NEW_KEY;
     const hostKey = hostId || "local";
     const mgr = managersByHost.get(hostKey) || managersByHost.get("local");
-    const conv =
-      key !== NEW_KEY && mgr && typeof mgr.getConversation === "function"
-        ? mgr.getConversation(key)
-        : null;
+    if (getQuotaState(hostKey).updatedAtMs === 0) {
+      syncCachedUsageForHost(hostKey);
+    }
+    const conv = key !== NEW_KEY ? getSyncConversation(mgr, key) : null;
     const bridge = findBridgeForKey(key);
-    const goal = conv?.threadGoal || null;
-    const inGoalMode = Boolean(goal && goal.status !== "complete");
+    const goal = conv?.threadGoal || (key !== NEW_KEY ? goalByThread.get(key) || null : null);
+    const inGoalMode = Boolean(
+      goal && goal.status && goal.status !== "complete" && goal.status !== "budgetLimited",
+    );
     const running = isTurnInProgress(conv, bridge);
     const quotaOut =
       isHostQuotaExhausted(hostKey) ||
       Boolean(bridge && isQuotaReasonString(bridge.disabledReasons));
+    const syncLastTurnQuotaErr =
+      isLastTurnQuotaError(conv) || isBridgeLastTurnQuotaError(bridge);
+    const syncPausedQueue = hasQuotaOrInterruptedPausedQueue(bridge);
     const draft = bridge ? readBridgeText(bridge).trim() : "";
+    const needsAsyncHydration = key !== NEW_KEY && (Boolean(mgr && mgr.isRpc) || conv == null);
 
     const entry = {
       key,
@@ -800,14 +1210,17 @@ function createAutoContinueController(env) {
       state: "watching",
       mode: inGoalMode ? "goal" : "normal",
       armedAt: clockNow(),
+      hydratedOnce: !needsAsyncHydration,
       hadTurnWhileArmed: running,
       hadQuotaError: false,
+      resumeQueueAfterTurn: false,
       lastDraftText: draft,
       dispatchAttempts: 0,
       lastDispatchAt: 0,
       goalKickTimer: null,
       immediateResumeTimer: null,
       submitRetryTimer: null,
+      queueResumeTimer: null,
     };
 
     entries.set(key, entry);
@@ -815,7 +1228,7 @@ function createAutoContinueController(env) {
     if (key === NEW_KEY) {
       if (quotaOut) {
         entry.state = "waiting_quota";
-        scheduleQuotaProbe(hostKey);
+        scheduleOneShotResetFallback(hostKey);
       }
       notifyListeners();
       return entry;
@@ -824,62 +1237,57 @@ function createAutoContinueController(env) {
     if (inGoalMode) {
       if (goal.status === "usageLimited") {
         entry.hadQuotaError = true;
+        entry.state = "waiting_quota";
         if (quotaOut) {
-          entry.state = "waiting_quota";
-          scheduleQuotaProbe(hostKey);
-        } else {
-          entry.state = "waiting_quota";
+          scheduleOneShotResetFallback(hostKey);
+        } else if (!needsAsyncHydration) {
           entry.immediateResumeTimer = scheduleTimeout(() => {
             entry.immediateResumeTimer = null;
             dispatchEntry(entry);
           }, IMMEDIATE_RESUME_DELAY_MS);
         }
-      } else if (goal.status === "paused") {
+      } else if ((goal.status === "paused" || goal.status === "active") && !running) {
         if (quotaOut) {
           entry.hadQuotaError = true;
           entry.state = "waiting_quota";
-          scheduleQuotaProbe(hostKey);
-        } else if (isLastTurnQuotaError(conv)) {
+          scheduleOneShotResetFallback(hostKey);
+        } else if (syncLastTurnQuotaErr) {
           entry.hadQuotaError = true;
           entry.state = "waiting_quota";
-          entry.immediateResumeTimer = scheduleTimeout(() => {
-            entry.immediateResumeTimer = null;
-            dispatchEntry(entry);
-          }, IMMEDIATE_RESUME_DELAY_MS);
-        }
-      } else if (goal.status === "active" && !running) {
-        if (quotaOut) {
-          entry.hadQuotaError = true;
-          entry.state = "waiting_quota";
-          scheduleQuotaProbe(hostKey);
-        } else if (isLastTurnQuotaError(conv)) {
-          entry.hadQuotaError = true;
-          entry.state = "waiting_quota";
-          entry.immediateResumeTimer = scheduleTimeout(() => {
-            entry.immediateResumeTimer = null;
-            dispatchEntry(entry);
-          }, IMMEDIATE_RESUME_DELAY_MS);
+          if (!needsAsyncHydration) {
+            entry.immediateResumeTimer = scheduleTimeout(() => {
+              entry.immediateResumeTimer = null;
+              dispatchEntry(entry);
+            }, IMMEDIATE_RESUME_DELAY_MS);
+          }
         }
       }
       notifyListeners();
+      if (needsAsyncHydration) hydrateArmedEntry(entry);
       return entry;
     }
 
-    // Non-Goal mode
+    // Non-Goal mode (explicit manual Off -> On)
     if (!running) {
       if (quotaOut) {
         entry.state = "waiting_quota";
-        scheduleQuotaProbe(hostKey);
-      } else if (isLastTurnQuotaError(conv)) {
-        entry.hadQuotaError = true;
+        if (syncLastTurnQuotaErr) entry.hadQuotaError = true;
+        if (syncPausedQueue) entry.resumeQueueAfterTurn = true;
+        scheduleOneShotResetFallback(hostKey);
+      } else if (syncLastTurnQuotaErr || syncPausedQueue) {
+        if (syncLastTurnQuotaErr) entry.hadQuotaError = true;
+        if (syncPausedQueue) entry.resumeQueueAfterTurn = true;
         entry.state = "waiting_quota";
-        entry.immediateResumeTimer = scheduleTimeout(() => {
-          entry.immediateResumeTimer = null;
-          dispatchEntry(entry);
-        }, IMMEDIATE_RESUME_DELAY_MS);
+        if (!needsAsyncHydration) {
+          entry.immediateResumeTimer = scheduleTimeout(() => {
+            entry.immediateResumeTimer = null;
+            dispatchEntry(entry);
+          }, IMMEDIATE_RESUME_DELAY_MS);
+        }
       }
     }
     notifyListeners();
+    if (needsAsyncHydration) hydrateArmedEntry(entry);
     return entry;
   }
 
@@ -927,7 +1335,145 @@ function createAutoContinueController(env) {
 
   function onGoalCleared(conversationId) {
     if (!conversationId) return;
-    disarm(conversationId);
+    goalByThread.delete(conversationId);
+    const entry = entries.get(conversationId);
+    if (!entry) return;
+    // Persistent toggle: cancel Goal wait and return cleanly to green watching state.
+    clearEntryTimers(entry);
+    entry.mode = "normal";
+    entry.state = "watching";
+    entry.hadQuotaError = false;
+    entry.resumeQueueAfterTurn = false;
+    clearResetFallbackIfIdle(entry.hostId);
+    notifyListeners();
+  }
+
+  function finishTurnCompleted(hostKey, threadId, params, entry, conv) {
+    if (entries.get(threadId) !== entry) return;
+    if (isRecent(recentUserStop, threadId)) {
+      disarm(threadId);
+      return;
+    }
+
+    const goal = conv?.threadGoal || goalByThread.get(threadId) || null;
+    const inGoalMode = Boolean(
+      goal && goal.status && goal.status !== "complete" && goal.status !== "budgetLimited",
+    );
+    entry.mode = inGoalMode ? "goal" : "normal";
+
+    const turn = params.turn || {};
+    const status = turn.status;
+    const isQuotaFailure =
+      entry.hadQuotaError ||
+      isUsageLimitErrorInfo(turn.error?.codexErrorInfo) ||
+      hasQuotaErrorItem(turn);
+    const bridge = findBridgeForKey(threadId);
+    const hasPausedQueue = getPausedQueuedMessages(bridge).length > 0;
+
+    if (inGoalMode) {
+      if (isQuotaFailure || isHostQuotaExhausted(hostKey) || goal.status === "usageLimited") {
+        clearEntryTimers(entry);
+        entry.hadQuotaError = true;
+        entry.state = "waiting_quota";
+        const q = getQuotaState(hostKey);
+        q.exhausted = true;
+        q.updatedAtMs = clockNow();
+        scheduleOneShotResetFallback(hostKey);
+        notifyListeners();
+        return;
+      }
+      if (status === "completed") {
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        notifyListeners();
+        return;
+      }
+      if (status === "failed" && !isQuotaFailure) {
+        clearEntryTimers(entry);
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        entry.resumeQueueAfterTurn = false;
+        notifyListeners();
+        return;
+      }
+      return;
+    }
+
+    // Non-Goal mode
+    if (isQuotaFailure) {
+      clearEntryTimers(entry);
+      entry.hadQuotaError = true;
+      entry.state = "waiting_quota";
+      const q = getQuotaState(hostKey);
+      q.exhausted = true;
+      q.updatedAtMs = clockNow();
+      scheduleOneShotResetFallback(hostKey);
+      notifyListeners();
+      return;
+    }
+    if (status === "completed") {
+      // Persistent toggle: stay armed in idle watching state without sending "continue".
+      // If queued messages were paused by a prior quota interruption, drain them cleanly.
+      clearEntryTimers(entry);
+      entry.state = "watching";
+      entry.hadTurnWhileArmed = false;
+      entry.hadQuotaError = false;
+      clearResetFallbackIfIdle(hostKey);
+      if (entry.resumeQueueAfterTurn || hasPausedQueue) {
+        scheduleQueueResume(entry);
+      }
+      notifyListeners();
+      return;
+    }
+    if (status === "interrupted") {
+      if (isHostQuotaExhausted(hostKey) && !isRecent(recentUserStop, threadId)) {
+        clearEntryTimers(entry);
+        entry.hadQuotaError = true;
+        entry.state = "waiting_quota";
+        scheduleOneShotResetFallback(hostKey);
+        notifyListeners();
+      } else {
+        // Non-quota interruption without user-stop -> return cleanly to watching.
+        clearEntryTimers(entry);
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        entry.resumeQueueAfterTurn = false;
+        notifyListeners();
+      }
+      return;
+    }
+    if (status === "failed") {
+      // Non-quota failure -> stay watching without auto-sending "continue".
+      clearEntryTimers(entry);
+      entry.state = "watching";
+      entry.hadQuotaError = false;
+      entry.resumeQueueAfterTurn = false;
+      notifyListeners();
+    }
+  }
+
+  function finishGoalPaused(hostKey, threadId, entry, conv) {
+    if (entries.get(threadId) !== entry) return;
+    if (isRecent(recentUserPause, threadId) || isRecent(recentUserStop, threadId)) {
+      disarm(threadId);
+      return;
+    }
+    const bridge = findBridgeForKey(threadId);
+    if (
+      entry.hadQuotaError ||
+      isHostQuotaExhausted(hostKey) ||
+      isLastTurnQuotaError(conv) ||
+      isBridgeLastTurnQuotaError(bridge)
+    ) {
+      clearEntryTimers(entry);
+      entry.hadQuotaError = true;
+      entry.state = "waiting_quota";
+      scheduleOneShotResetFallback(hostKey);
+      notifyListeners();
+    } else {
+      // Non-quota pause (e.g., manual pause from another view/client) -> disarm.
+      disarm(threadId);
+    }
   }
 
   function onNotification(hostId, notif) {
@@ -968,7 +1514,7 @@ function createAutoContinueController(env) {
     if (method === "error") {
       const errObj = params.error || {};
       const willRetry = Boolean(params.willRetry);
-      if (errObj.codexErrorInfo === "usageLimitExceeded" && !willRetry) {
+      if (isUsageLimitErrorInfo(errObj.codexErrorInfo) && !willRetry) {
         const q = getQuotaState(hostKey);
         q.exhausted = true;
         q.updatedAtMs = clockNow();
@@ -977,7 +1523,7 @@ function createAutoContinueController(env) {
           clearEntryTimers(entry);
           entry.hadQuotaError = true;
           entry.state = "waiting_quota";
-          scheduleQuotaProbe(hostKey);
+          scheduleOneShotResetFallback(hostKey);
           notifyListeners();
         }
         return;
@@ -995,88 +1541,36 @@ function createAutoContinueController(env) {
         disarm(threadId);
         return;
       }
-
-      const mgr = managersByHost.get(hostKey);
-      const conv = mgr?.getConversation?.(threadId) || null;
-      const goal = conv?.threadGoal || null;
-      const inGoalMode = hasActiveGoalObject(conv);
-      entry.mode = inGoalMode ? "goal" : "normal";
-
-      const turn = params.turn || {};
-      const status = turn.status;
-      const isQuotaFailure =
-        entry.hadQuotaError ||
-        turn.error?.codexErrorInfo === "usageLimitExceeded" ||
-        hasQuotaErrorItem(turn);
-
-      if (inGoalMode) {
-        if (isQuotaFailure || isHostQuotaExhausted(hostKey) || goal.status === "usageLimited") {
-          clearEntryTimers(entry);
-          entry.hadQuotaError = true;
-          entry.state = "waiting_quota";
-          const q = getQuotaState(hostKey);
-          q.exhausted = true;
-          q.updatedAtMs = clockNow();
-          scheduleQuotaProbe(hostKey);
-          notifyListeners();
-          return;
-        }
-        if (status === "completed") {
-          // Goal spans multiple turns; stay armed until Goal completes or user pauses/stops.
-          entry.state = "watching";
-          entry.hadQuotaError = false;
-          notifyListeners();
-          return;
-        }
-        if (status === "failed" && !isQuotaFailure) {
-          disarm(threadId);
-          return;
-        }
-        return;
-      }
-
-      // Non-Goal mode
-      if (isQuotaFailure) {
-        clearEntryTimers(entry);
-        entry.hadQuotaError = true;
-        entry.state = "waiting_quota";
-        const q = getQuotaState(hostKey);
-        q.exhausted = true;
-        q.updatedAtMs = clockNow();
-        scheduleQuotaProbe(hostKey);
-        notifyListeners();
-        return;
-      }
-      if (status === "completed") {
-        // One-shot round finished normally -> disarm!
-        disarm(threadId);
-        return;
-      }
-      if (status === "interrupted") {
-        if (isHostQuotaExhausted(hostKey) && !isRecent(recentUserStop, threadId)) {
-          clearEntryTimers(entry);
-          entry.hadQuotaError = true;
-          entry.state = "waiting_quota";
-          scheduleQuotaProbe(hostKey);
-          notifyListeners();
-        } else {
-          disarm(threadId);
-        }
-        return;
-      }
-      if (status === "failed") {
-        // Non-quota failure -> disarm safely.
-        disarm(threadId);
+      const mgr = managersByHost.get(hostKey) || managersByHost.get("local");
+      if (mgr && mgr.isRpc) {
+        readConversation(mgr, threadId).then((conv) => {
+          finishTurnCompleted(hostKey, threadId, params, entry, conv);
+        });
+      } else {
+        const conv = getSyncConversation(mgr, threadId);
+        finishTurnCompleted(hostKey, threadId, params, entry, conv);
       }
       return;
     }
 
     if (method === "thread/goal/updated") {
+      const goal = params.goal;
+      if (goal && typeof goal === "object") {
+        goalByThread.set(threadId, goal);
+      } else {
+        goalByThread.delete(threadId);
+      }
       const entry = entries.get(threadId);
       if (!entry) return;
-      const goal = params.goal;
       if (!goal || goal.status === "complete" || goal.status === "budgetLimited") {
-        disarm(threadId);
+        // Persistent toggle: keep armed in idle watching state after Goal finishes.
+        clearEntryTimers(entry);
+        entry.mode = "normal";
+        entry.state = "watching";
+        entry.hadQuotaError = false;
+        entry.resumeQueueAfterTurn = false;
+        clearResetFallbackIfIdle(hostKey);
+        notifyListeners();
         return;
       }
       entry.mode = "goal";
@@ -1093,7 +1587,7 @@ function createAutoContinueController(env) {
         const q = getQuotaState(hostKey);
         q.exhausted = true;
         q.updatedAtMs = clockNow();
-        scheduleQuotaProbe(hostKey);
+        scheduleOneShotResetFallback(hostKey);
         notifyListeners();
         return;
       }
@@ -1102,17 +1596,14 @@ function createAutoContinueController(env) {
           disarm(threadId);
           return;
         }
-        const mgr = managersByHost.get(hostKey);
-        const conv = mgr?.getConversation?.(threadId) || null;
-        if (entry.hadQuotaError || isHostQuotaExhausted(hostKey) || isLastTurnQuotaError(conv)) {
-          clearEntryTimers(entry);
-          entry.hadQuotaError = true;
-          entry.state = "waiting_quota";
-          scheduleQuotaProbe(hostKey);
-          notifyListeners();
+        const mgr = managersByHost.get(hostKey) || managersByHost.get("local");
+        if (mgr && mgr.isRpc) {
+          readConversation(mgr, threadId).then((conv) => {
+            finishGoalPaused(hostKey, threadId, entry, conv);
+          });
         } else {
-          // Non-quota pause (e.g., manual pause from another view/client) -> disarm.
-          disarm(threadId);
+          const conv = getSyncConversation(mgr, threadId);
+          finishGoalPaused(hostKey, threadId, entry, conv);
         }
         return;
       }
@@ -1126,6 +1617,119 @@ function createAutoContinueController(env) {
     if (method === "thread/goal/cleared") {
       onGoalCleared(threadId);
     }
+  }
+
+  function registerRpcClient(hostId, rpc, scope) {
+    if (!rpc || (typeof rpc !== "object" && typeof rpc !== "function")) return () => {};
+    const hostKey = hostId || "local";
+    if (scope && typeof scope === "object") {
+      usageScopes.add(scope);
+      syncCachedUsageFromScope(hostKey, scope);
+    }
+
+    let active = true;
+    let subPromise = null;
+    let subStub = null;
+
+    const adapter = {
+      isRpc: true,
+      hostId: hostKey,
+      rpc,
+      scope: scope || null,
+      getConversation: (convId) => callRpc(rpc, "getConversation", convId),
+      getThreadExecutionState: (convId) => callRpc(rpc, "getThreadExecutionState", convId),
+      sendFollowUpMessage: (convId, opts) => callRpc(rpc, "sendFollowUpMessage", convId, opts),
+      setThreadGoalStatus: (convId, opts) => {
+        if (opts && opts.__codexAutoContinueInternal) {
+          const clean = { ...opts };
+          delete clean.__codexAutoContinueInternal;
+          return callRpc(rpc, "setThreadGoalStatus", convId, clean);
+        }
+        return callRpc(rpc, "setThreadGoalStatus", convId, opts);
+      },
+      resumeInterruptedQueuedMessages: async (convId) => {
+        const tc = await callRpc(rpc, "getTurnCoordinator");
+        if (!tc) return undefined;
+        try {
+          return await callRpc(tc, "resumeInterruptedQueuedMessages", convId);
+        } finally {
+          disposeRpcHandle(tc);
+        }
+      },
+    };
+
+    managersByHost.set(hostKey, adapter);
+
+    const cleanupSub = () => {
+      if (!active) return;
+      active = false;
+      disposeRpcHandle(subPromise);
+      disposeRpcHandle(subStub);
+      subPromise = null;
+      subStub = null;
+    };
+
+    if (typeof rpc.subscribe === "function") {
+      try {
+        subPromise = rpc.subscribe({
+          type: "notification",
+          key: { hostId: hostKey },
+          methods: [
+            "turn/started",
+            "turn/completed",
+            "error",
+            "thread/goal/updated",
+            "thread/goal/cleared",
+            "account/rateLimits/updated",
+          ],
+          listener: (notif) => {
+            if (active) onNotification(hostKey, notif);
+          },
+        });
+        if (subPromise && typeof subPromise.onRpcBroken === "function") {
+          subPromise.onRpcBroken(cleanupSub);
+        }
+        if (subPromise && typeof subPromise.then === "function") {
+          subPromise.then(
+            (sub) => {
+              if (!active) {
+                disposeRpcHandle(sub);
+                return;
+              }
+              subStub = sub;
+              if (sub && typeof sub.onRpcBroken === "function") {
+                sub.onRpcBroken(cleanupSub);
+              }
+            },
+            () => cleanupSub(),
+          );
+        }
+      } catch {
+        cleanupSub();
+      }
+    }
+
+    // Re-hydrate only entries armed before RPC finished connecting (never re-trigger settled idle toggles).
+    let shouldEvaluateWaiting = false;
+    for (const entry of [...entries.values()]) {
+      if ((entry.hostId || "local") === hostKey && entry.key !== NEW_KEY) {
+        if (entry.state === "waiting_quota" && !isHostQuotaExhausted(hostKey)) {
+          shouldEvaluateWaiting = true;
+        } else if (entry.state === "watching" && !entry.hydratedOnce) {
+          hydrateArmedEntry(entry);
+        }
+      }
+    }
+    if (shouldEvaluateWaiting) {
+      evaluateWaitingEntries(hostKey);
+    }
+
+    return () => {
+      cleanupSub();
+      if (managersByHost.get(hostKey) === adapter) {
+        managersByHost.delete(hostKey);
+      }
+    };
   }
 
   function registerManager(mgr) {
@@ -1204,6 +1808,18 @@ function createAutoContinueController(env) {
     if (entry) {
       const draft = readBridgeText(snapshot).trim();
       entry.lastDraftText = draft;
+      // If user returned to a conversation that still has paused queued messages pending drain
+      // after a quota-resumed turn finished, resume them once idle & quota is available.
+      if (
+        entry.resumeQueueAfterTurn &&
+        entry.state === "watching" &&
+        !stored.isResponseInProgress &&
+        !isHostQuotaExhausted(snapshot.hostId || "local") &&
+        getPausedQueuedMessages(stored).length > 0 &&
+        entry.queueResumeTimer == null
+      ) {
+        scheduleQueueResume(entry);
+      }
     }
 
     const hostKey = snapshot.hostId || "local";
@@ -1253,33 +1869,6 @@ function createAutoContinueController(env) {
     };
   }
 
-  // Wake-from-sleep / focus catchup (strictly respecting 15s cooldown)
-  function onAppWake() {
-    const nowMs = clockNow();
-    const checkedHosts = new Set();
-    for (const entry of entries.values()) {
-      if (entry.state !== "waiting_quota") continue;
-      const hostKey = entry.hostId || "local";
-      if (checkedHosts.has(hostKey)) continue;
-      checkedHosts.add(hostKey);
-      const q = getQuotaState(hostKey);
-      if (!q.nextResetAtMs || q.nextResetAtMs <= nowMs) {
-        if (!q.lastProbeAtMs || nowMs - q.lastProbeAtMs >= MIN_PROBE_INTERVAL_MS) {
-          runQuotaProbe(hostKey);
-        }
-      }
-    }
-  }
-
-  if (doc && typeof doc.addEventListener === "function") {
-    doc.addEventListener("visibilitychange", () => {
-      if (doc.visibilityState === "visible") onAppWake();
-    });
-  }
-  if (win && typeof win.addEventListener === "function") {
-    win.addEventListener("focus", onAppWake);
-  }
-
   return {
     NEW_KEY,
     arm,
@@ -1287,6 +1876,7 @@ function createAutoContinueController(env) {
     toggle,
     getStatus,
     registerManager,
+    registerRpcClient,
     observeUsage,
     observeRateLimits,
     syncComposerSnapshot,
@@ -1295,7 +1885,6 @@ function createAutoContinueController(env) {
     onUserStop,
     onUserPauseGoal,
     onGoalCleared,
-    onAppWake,
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -1577,6 +2166,10 @@ function attachAutoContinueDom(controller) {
       disabledReasons: renderInfo.disabledReasons || "",
       isResponseInProgress: Boolean(renderInfo.isResponseInProgress),
       composerController: renderInfo.composerController || null,
+      lastTurnStatus: renderInfo.lastTurnStatus || null,
+      lastTurnError: renderInfo.lastTurnError || null,
+      queuedMessageList: renderInfo.queuedMessageList || null,
+      queuedFollowUpSubmission: renderInfo.queuedFollowUpSubmission || null,
     });
     scheduleUiSync();
   }
@@ -1769,11 +2362,52 @@ function verifyRspackScopes(beforeSource, afterSource, allowedNewIdentifiers = n
   }
 }
 
+function isFunctionNode(node) {
+  return (
+    node &&
+    (node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression")
+  );
+}
+
+function findFunctions(root, predicate) {
+  const out = [];
+  function walk(node, ancestors) {
+    if (!node || typeof node !== "object" || !node.type) return;
+    if (isFunctionNode(node) && predicate(node, ancestors)) {
+      out.push({ node, ancestors: [...ancestors] });
+    }
+    ancestors.push(node);
+    for (const val of Object.values(node)) {
+      if (Array.isArray(val)) {
+        for (const child of val) walk(child, ancestors);
+      } else if (val?.type) {
+        walk(val, ancestors);
+      }
+    }
+    ancestors.pop();
+  }
+  walk(root, []);
+  return out;
+}
+
+function isPureRefExpr(node) {
+  if (!node) return false;
+  if (node.type === "Identifier") return true;
+  if (node.type === "MemberExpression" && !node.computed && node.property?.type === "Identifier") {
+    return isPureRefExpr(node.object);
+  }
+  return false;
+}
+
 function patchCoreSource(source) {
   if (source.includes(CORE_MARKER)) {
     return { status: "already", code: source, changes: [] };
   }
-  if (!source.includes("AppServerRequestClient hostId") || !source.includes("/wham/usage")) {
+  const hasDesktopRpc = source.includes("Desktop host did not provide its AppServerManager service");
+  const hasInProcessMgr = source.includes("AppServerRequestClient hostId");
+  if ((!hasDesktopRpc && !hasInProcessMgr) || !source.includes("/wham/usage")) {
     return { status: "none", code: source, changes: [] };
   }
 
@@ -1781,66 +2415,169 @@ function patchCoreSource(source) {
   const edits = [];
   const changes = [];
 
-  // 1. Hook AppServerManager constructor (identified by "AppServerRequestClient hostId")
-  const ctors = findNodes(
-    ast,
-    (node) =>
-      node.type === "MethodDefinition" &&
-      node.kind === "constructor" &&
-      node.value?.body?.type === "BlockStatement" &&
-      source.slice(node.start, node.end).includes("AppServerRequestClient hostId"),
-  );
-  if (ctors.length !== 1) {
-    return {
-      status: "error",
-      code: source,
-      reason: `AppServerManager constructor ambiguous/missing (${ctors.length})`,
-    };
-  }
-  const ctorBody = ctors[0].value.body;
-  const registerCall = "globalThis.__codexAutoContinue?.registerManager?.(this)";
+  // 1. Hook Renderer Cap'n Web AppServerManager RPC bridge (`function z(e)`)
+  if (hasDesktopRpc) {
+    const hostFns = findFunctions(
+      ast,
+      (fn) =>
+        fn.body?.type === "BlockStatement" &&
+        findNodes(
+          fn.body,
+          (n) => isStringContaining(n, "Desktop host did not provide its AppServerManager service"),
+          true,
+        ).length > 0,
+    );
+    if (hostFns.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Desktop AppServerManager RPC host function ambiguous/missing (${hostFns.length})`,
+      };
+    }
+    const rpcHostFn = hostFns[0].node;
+    const rpcScopeParam =
+      rpcHostFn.params?.[0]?.type === "Identifier" ? rpcHostFn.params[0].name : null;
+    if (!rpcScopeParam) {
+      return {
+        status: "error",
+        code: source,
+        reason: "Desktop AppServerManager RPC host function missing scope parameter",
+      };
+    }
 
-  // Cover both early own-scope `return;` statements and the normal end of constructor.
-  const ownReturns = findNodes(ctorBody, (n) => n.type === "ReturnStatement", true);
-  for (const ret of ownReturns) {
-    if (!ret.argument) {
-      edits.push({ start: ret.start, end: ret.end, text: `{${registerCall};return;}` });
+    const connBinderFns = findFunctions(rpcHostFn.body, (fn) => {
+      if (fn.body?.type !== "BlockStatement") return false;
+      const decls = findNodes(
+        fn.body,
+        (n) =>
+          n.type === "VariableDeclaration" &&
+          n.declarations.some(
+            (d) =>
+              d.init?.type === "ObjectExpression" &&
+              d.init.properties.some((p) => propKey(p) === "hostId") &&
+              d.init.properties.some((p) => propKey(p) === "rpc") &&
+              d.init.properties.some((p) => propKey(p) === "directPortGeneration"),
+          ),
+        true,
+      );
+      return decls.length === 1;
+    });
+    if (connBinderFns.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Desktop RPC connection binder ambiguous/missing (${connBinderFns.length})`,
+      };
+    }
+    const binderFn = connBinderFns[0].node;
+    const wVarDecl = findNodes(
+      binderFn.body,
+      (n) =>
+        n.type === "VariableDeclaration" &&
+        n.declarations.some(
+          (d) =>
+            d.init?.type === "ObjectExpression" &&
+            d.init.properties.some((p) => propKey(p) === "hostId") &&
+            d.init.properties.some((p) => propKey(p) === "rpc") &&
+            d.init.properties.some((p) => propKey(p) === "directPortGeneration"),
+        ),
+      true,
+    )[0];
+    const wObj = wVarDecl.declarations.find(
+      (d) =>
+        d.init?.type === "ObjectExpression" &&
+        d.init.properties.some((p) => propKey(p) === "directPortGeneration"),
+    ).init;
+    const hostProp = wObj.properties.find((p) => propKey(p) === "hostId");
+    const rpcProp = wObj.properties.find((p) => propKey(p) === "rpc");
+    const hostExpr = source.slice(hostProp.value.start, hostProp.value.end);
+    const rpcExpr = source.slice(rpcProp.value.start, rpcProp.value.end);
+
+    const connObjDecls = findNodes(
+      binderFn.body,
+      (n) =>
+        n.type === "VariableDeclarator" &&
+        n.id?.type === "Identifier" &&
+        n.init?.type === "ObjectExpression" &&
+        n.init.properties.some(
+          (p) => propKey(p) === "stop" && p.value?.body?.type === "BlockStatement",
+        ),
+      true,
+    );
+    if (connObjDecls.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Desktop RPC connection handle with stop() ambiguous/missing (${connObjDecls.length})`,
+      };
+    }
+    const connVarName = connObjDecls[0].id.name;
+    const stopBody = connObjDecls[0].init.properties.find((p) => propKey(p) === "stop").value.body;
+
+    edits.push({
+      start: stopBody.start + 1,
+      end: stopBody.start + 1,
+      text: `try{${connVarName}.__codexAcStop?.();}catch{}`,
+    });
+    const sep = source[wVarDecl.end - 1] === ";" ? "" : ";";
+    edits.push({
+      start: wVarDecl.end,
+      end: wVarDecl.end,
+      text: `${sep}${connVarName}.__codexAcStop=globalThis.__codexAutoContinue?.registerRpcClient?.(${hostExpr},${rpcExpr},${rpcScopeParam});`,
+    });
+    changes.push("register renderer Cap'n Web AppServerManager RPC clients for live notifications and actions");
+  }
+
+  // 2. Fallback: hook in-process AppServerManager constructor when bundled
+  if (hasInProcessMgr) {
+    const ctors = findNodes(
+      ast,
+      (node) =>
+        node.type === "MethodDefinition" &&
+        node.kind === "constructor" &&
+        node.value?.body?.type === "BlockStatement" &&
+        source.slice(node.start, node.end).includes("AppServerRequestClient hostId"),
+    );
+    if (ctors.length > 1 || (!hasDesktopRpc && ctors.length !== 1)) {
+      return {
+        status: "error",
+        code: source,
+        reason: `AppServerManager constructor ambiguous/missing (${ctors.length})`,
+      };
+    }
+    if (ctors.length === 1) {
+      const ctorBody = ctors[0].value.body;
+      const registerCall = "globalThis.__codexAutoContinue?.registerManager?.(this)";
+      const ownReturns = findNodes(ctorBody, (n) => n.type === "ReturnStatement", true);
+      for (const ret of ownReturns) {
+        if (!ret.argument) {
+          edits.push({ start: ret.start, end: ret.end, text: `{${registerCall};return;}` });
+        }
+      }
+      edits.push({
+        start: ctorBody.end - 1,
+        end: ctorBody.end - 1,
+        text: `;${registerCall};`,
+      });
+      changes.push("register in-process AppServerManager instances (fallback)");
     }
   }
-  edits.push({
-    start: ctorBody.end - 1,
-    end: ctorBody.end - 1,
-    text: `;${registerCall};`,
-  });
-  changes.push("register AppServerManager instances for turn/goal/rate-limit lifecycle tracking");
 
-  // 2. Hook `/wham/usage` fetch function return value (passively observe official usage payloads)
-  const usageFuncs = [];
-  function findUsageFuncs(node) {
-    if (!node || typeof node !== "object") return;
-    if (
-      (node.type === "FunctionDeclaration" ||
-        node.type === "FunctionExpression" ||
-        node.type === "ArrowFunctionExpression") &&
-      node.body?.type === "BlockStatement"
-    ) {
-      const directCalls = findNodes(
-        node.body,
+  // 3. Hook `/wham/usage` fetch function return value (passively observe official usage payloads)
+  const usageFuncs = findFunctions(
+    ast,
+    (fn) =>
+      fn.body?.type === "BlockStatement" &&
+      findNodes(
+        fn.body,
         (n) =>
           n.type === "CallExpression" &&
           propKey(n.callee) === "safeGet" &&
           n.arguments.length >= 1 &&
           isStringContaining(n.arguments[0], "/wham/usage"),
         true,
-      );
-      if (directCalls.length > 0) usageFuncs.push(node);
-    }
-    for (const val of Object.values(node)) {
-      if (Array.isArray(val)) val.forEach(findUsageFuncs);
-      else if (val?.type) findUsageFuncs(val);
-    }
-  }
-  findUsageFuncs(ast);
+      ).length > 0,
+  ).map((x) => x.node);
 
   if (usageFuncs.length !== 1) {
     return {
@@ -1875,6 +2612,156 @@ function patchCoreSource(source) {
     text: `{const __codexAcU=(${retExpr});globalThis.__codexAutoContinue?.observeUsage?.("local",__codexAcU${scopeArg});return __codexAcU;}`,
   });
   changes.push("passively observe /wham/usage responses and capture official rate-limit query scope");
+
+  // 4. Hook Celcius push `usage.snapshot` cache write when present (`codex-work-usage-push-v1`)
+  if (source.includes("codex-work-usage-push-v1")) {
+    const pushWatchFns = findFunctions(
+      ast,
+      (fn) =>
+        fn.body?.type === "BlockStatement" &&
+        findNodes(
+          fn.body,
+          (n) => isStringContaining(n, "codex-work-usage-push-v1"),
+          true,
+        ).length > 0,
+    );
+    if (pushWatchFns.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Celcius usage push handler scope ambiguous/missing (${pushWatchFns.length})`,
+      };
+    }
+    const { node: pushWatchFn, ancestors: pushAncestors } = pushWatchFns[0];
+    const outerPushFn = [...pushAncestors].reverse().find(isFunctionNode);
+    const pushScopeParam =
+      outerPushFn?.params?.[0]?.type === "Identifier" ? outerPushFn.params[0].name : null;
+
+    const snapshotFns = findFunctions(
+      pushWatchFn.body,
+      (fn) =>
+        fn.body?.type === "BlockStatement" &&
+        findNodes(fn.body, (n) => isStringContaining(n, "duplicate_snapshot"), true).length > 0,
+    );
+    if (snapshotFns.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Celcius usage.snapshot handler ambiguous/missing (${snapshotFns.length})`,
+      };
+    }
+    const setQueryCalls = findNodes(
+      snapshotFns[0].node.body,
+      (n) =>
+        n.type === "CallExpression" &&
+        propKey(n.callee) === "setQueryData" &&
+        n.arguments.length >= 2 &&
+        n.arguments[1]?.type === "Identifier",
+      true,
+    );
+    if (setQueryCalls.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Celcius usage.snapshot setQueryData call ambiguous/missing (${setQueryCalls.length})`,
+      };
+    }
+    const sqCall = setQueryCalls[0];
+    const origSqCall = source.slice(sqCall.start, sqCall.end);
+    const payloadIdent = sqCall.arguments[1].name;
+    const pushScopeArg = pushScopeParam ? `,${pushScopeParam}` : "";
+    edits.push({
+      start: sqCall.start,
+      end: sqCall.end,
+      text: `(${origSqCall},globalThis.__codexAutoContinue?.observeUsage?.("local",${payloadIdent}${pushScopeArg}))`,
+    });
+    changes.push("passively observe Celcius push usage.snapshot updates");
+  }
+
+  // 5. Hook renderer user-initiated Goal Pause / Goal Clear / Stop actions without mutating RPC Proxies
+  if (hasDesktopRpc) {
+    // 5a. User Goal Pause (`<client>.setThreadGoalStatus(convId, { status, ... })`)
+    const goalStatusCalls = findNodes(
+      ast,
+      (n) =>
+        n.type === "CallExpression" &&
+        propKey(n.callee) === "setThreadGoalStatus" &&
+        n.arguments.length >= 2 &&
+        isPureRefExpr(n.arguments[0]) &&
+        n.arguments[1]?.type === "ObjectExpression" &&
+        n.arguments[1].properties.some(
+          (p) => propKey(p) === "status" && isPureRefExpr(p.value),
+        ),
+    );
+    if (goalStatusCalls.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Renderer setThreadGoalStatus call site ambiguous/missing (${goalStatusCalls.length})`,
+      };
+    }
+    const gsCall = goalStatusCalls[0];
+    const gsConvExpr = source.slice(gsCall.arguments[0].start, gsCall.arguments[0].end);
+    const gsStatusProp = gsCall.arguments[1].properties.find((p) => propKey(p) === "status");
+    const gsStatusExpr = source.slice(gsStatusProp.value.start, gsStatusProp.value.end);
+    const origGsCall = source.slice(gsCall.start, gsCall.end);
+    edits.push({
+      start: gsCall.start,
+      end: gsCall.end,
+      text: `(("paused"===${gsStatusExpr}&&globalThis.__codexAutoContinue?.onUserPauseGoal?.(${gsConvExpr})),${origGsCall})`,
+    });
+
+    // 5b. User Goal Clear (`<client>.clearThreadGoal(convId, ...)`)
+    const goalClearCalls = findNodes(
+      ast,
+      (n) =>
+        n.type === "CallExpression" &&
+        propKey(n.callee) === "clearThreadGoal" &&
+        n.arguments.length >= 1 &&
+        isPureRefExpr(n.arguments[0]),
+    );
+    if (goalClearCalls.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Renderer clearThreadGoal call site ambiguous/missing (${goalClearCalls.length})`,
+      };
+    }
+    const gcCall = goalClearCalls[0];
+    const gcConvExpr = source.slice(gcCall.arguments[0].start, gcCall.arguments[0].end);
+    const origGcCall = source.slice(gcCall.start, gcCall.end);
+    edits.push({
+      start: gcCall.start,
+      end: gcCall.end,
+      text: `(globalThis.__codexAutoContinue?.onGoalCleared?.(${gcConvExpr}),${origGcCall})`,
+    });
+
+    // 5c. User Stop (`interruptConversationWithOutcome`)
+    const stopCalls = findNodes(
+      ast,
+      (n) =>
+        n.type === "CallExpression" &&
+        propKey(n.callee) === "interruptConversationWithOutcome" &&
+        n.arguments.length >= 1 &&
+        isPureRefExpr(n.arguments[0]),
+    );
+    if (stopCalls.length !== 1) {
+      return {
+        status: "error",
+        code: source,
+        reason: `Renderer interruptConversationWithOutcome call site ambiguous/missing (${stopCalls.length})`,
+      };
+    }
+    const stopCall = stopCalls[0];
+    const stopConvExpr = source.slice(stopCall.arguments[0].start, stopCall.arguments[0].end);
+    const origStopCall = source.slice(stopCall.start, stopCall.end);
+    edits.push({
+      start: stopCall.start,
+      end: stopCall.end,
+      text: `(globalThis.__codexAutoContinue?.onUserStop?.(${stopConvExpr}),${origStopCall})`,
+    });
+    changes.push("hook renderer user-stop, user-pause-goal, and clear-goal actions");
+  }
 
   const patched = `${buildRuntimeBootstrapSnippet()}${applyEdits(source, edits)}`;
   verifyRspackScopes(source, patched, new Set(["__codexAcU"]));
@@ -1927,16 +2814,22 @@ function extractComposerBridgeIdentifiers(fnNode, source) {
     }
   }
 
-  // 2. submitDisabledReasons & isResponseInProgress from JSX props object
+  // 2. submitDisabledReasons, isResponseInProgress, composerController, queuedMessageList & queuedFollowUpSubmission from JSX props object
   let reasonsName = null;
   let inProgressName = null;
   let controllerName = null;
+  let queuedListName = null;
+  let queuedSubmissionName = null;
   for (const obj of objExprs) {
     const reasonsProp = obj.properties.find((p) => propKey(p) === "submitDisabledReasons");
     const inProgProp = obj.properties.find((p) => propKey(p) === "isResponseInProgress");
     if (reasonsProp?.value?.type === "Identifier" && inProgProp?.value?.type === "Identifier") {
       reasonsName = reasonsProp.value.name;
       inProgressName = inProgProp.value.name;
+      const qlProp = obj.properties.find((p) => propKey(p) === "queuedMessageList");
+      const qsProp = obj.properties.find((p) => propKey(p) === "queuedFollowUpSubmission");
+      if (qlProp?.value?.type === "Identifier") queuedListName = qlProp.value.name;
+      if (qsProp?.value?.type === "Identifier") queuedSubmissionName = qsProp.value.name;
     }
     const ctrlProp = obj.properties.find((p) => propKey(p) === "composerController");
     if (ctrlProp?.value?.type === "Identifier") {
@@ -2003,6 +2896,55 @@ function extractComposerBridgeIdentifiers(fnNode, source) {
     }
   }
 
+  // 2c. Optional enrichment: extract lastTurnStatus & lastTurnError from
+  //     `"failed" === <statusId> && <errId>?.codexErrorInfo === "misalignmentPolicyViolation"`
+  let lastTurnStatusName = null;
+  let lastTurnErrorName = null;
+  const extractEqIdent = (bin, litValue) => {
+    if (!bin || bin.type !== "BinaryExpression" || bin.operator !== "===") return null;
+    if (bin.left?.type === "Literal" && bin.left.value === litValue && bin.right?.type === "Identifier") {
+      return bin.right.name;
+    }
+    if (bin.right?.type === "Literal" && bin.right.value === litValue && bin.left?.type === "Identifier") {
+      return bin.left.name;
+    }
+    return null;
+  };
+  const extractCodexErrorObj = (bin, litValue) => {
+    if (!bin || bin.type !== "BinaryExpression" || bin.operator !== "===") return null;
+    const checkSide = (memberSide, litSide) => {
+      if (litSide?.type !== "Literal" || litSide.value !== litValue) return null;
+      const target = memberSide?.type === "ChainExpression" ? memberSide.expression : memberSide;
+      if (
+        target?.type === "MemberExpression" &&
+        propKey(target) === "codexErrorInfo" &&
+        target.object?.type === "Identifier"
+      ) {
+        return target.object.name;
+      }
+      return null;
+    };
+    return checkSide(bin.left, bin.right) || checkSide(bin.right, bin.left);
+  };
+  for (const node of ownNodes) {
+    if (node.type === "LogicalExpression" && node.operator === "&&") {
+      const s1 = extractEqIdent(node.left, "failed");
+      const e1 = extractCodexErrorObj(node.right, "misalignmentPolicyViolation");
+      if (s1 && e1) {
+        lastTurnStatusName = s1;
+        lastTurnErrorName = e1;
+        break;
+      }
+      const s2 = extractEqIdent(node.right, "failed");
+      const e2 = extractCodexErrorObj(node.left, "misalignmentPolicyViolation");
+      if (s2 && e2) {
+        lastTurnStatusName = s2;
+        lastTurnErrorName = e2;
+        break;
+      }
+    }
+  }
+
   // 3. Final top-level ReturnStatement of the composer function
   const bodyStmts = fnNode.body.body;
   const lastStmt = bodyStmts[bodyStmts.length - 1];
@@ -2052,6 +2994,11 @@ function extractComposerBridgeIdentifiers(fnNode, source) {
     }
   }
 
+  if (lastTurnStatusName && !declared.has(lastTurnStatusName)) lastTurnStatusName = null;
+  if (lastTurnErrorName && !declared.has(lastTurnErrorName)) lastTurnErrorName = null;
+  if (queuedListName && !declared.has(queuedListName)) queuedListName = null;
+  if (queuedSubmissionName && !declared.has(queuedSubmissionName)) queuedSubmissionName = null;
+
   return {
     convIdName,
     hostIdName,
@@ -2059,6 +3006,10 @@ function extractComposerBridgeIdentifiers(fnNode, source) {
     inProgressName,
     controllerName,
     scopeKeyName,
+    lastTurnStatusName,
+    lastTurnErrorName,
+    queuedListName,
+    queuedSubmissionName,
     refAssignNode,
     finalReturn,
   };
@@ -2093,6 +3044,14 @@ function patchComposerSource(source) {
       end: info.refAssignNode.right.end,
       text: `((__codexAcRef)=>globalThis.__codexAutoContinue?.wrapComposerRef?.(__codexAcRef,${info.scopeKeyName})??__codexAcRef)(${origRefExpr})`,
     });
+    const lastTurnFields =
+      info.lastTurnStatusName && info.lastTurnErrorName
+        ? `,lastTurnStatus:${info.lastTurnStatusName},lastTurnError:${info.lastTurnErrorName}`
+        : "";
+    const queueFields =
+      info.queuedListName && info.queuedSubmissionName
+        ? `,queuedMessageList:${info.queuedListName},queuedFollowUpSubmission:${info.queuedSubmissionName}`
+        : "";
     const bridgeCall =
       `globalThis.__codexAutoContinue?.syncComposerRender?.({` +
       `scopeKey:${info.scopeKeyName},` +
@@ -2101,6 +3060,8 @@ function patchComposerSource(source) {
       `disabledReasons:${info.reasonsName},` +
       `isResponseInProgress:${info.inProgressName},` +
       `composerController:${info.controllerName}` +
+      `${lastTurnFields}` +
+      `${queueFields}` +
       `});`;
     edits.push({
       start: info.finalReturn.start,
@@ -2164,7 +3125,9 @@ function main() {
       const source = fs.readFileSync(filePath, "utf8");
       const isCoreCandidate =
         source.includes(CORE_MARKER) ||
-        (source.includes("AppServerRequestClient hostId") && source.includes("/wham/usage"));
+        ((source.includes("Desktop host did not provide its AppServerManager service") ||
+          source.includes("AppServerRequestClient hostId")) &&
+          source.includes("/wham/usage"));
       const isComposerCandidate =
         source.includes(COMPOSER_MARKER) ||
         (source.includes("data-codex-composer-root") &&

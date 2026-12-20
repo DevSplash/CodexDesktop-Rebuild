@@ -248,6 +248,19 @@ function buildWin(platform) {
 
   const resourcesDir = path.join(outApp, "resources");
 
+  // Patch bundled Skydive.exe manifest (`uiAccess="true"` -> `"false"`) so portable
+  // unpackaged Windows builds can direct-spawn Skydive without MSIX or EACCES.
+  const skydiveExePath = path.join(resourcesDir, "skydive", "Skydive.exe");
+  if (fs.existsSync(skydiveExePath)) {
+    const { patchSkydiveExecutable } = require("./patch-windows-portable-core");
+    const skyRes = patchSkydiveExecutable(skydiveExePath);
+    if (skyRes.status === "patched") {
+      console.log(`   [skydive] disabled uiAccess for unpackaged launch (stripped ${skyRes.strippedCertBytes}B signature)`);
+    } else if (skyRes.status === "already") {
+      console.log("   [skydive] uiAccess already disabled");
+    }
+  }
+
   // Compute old ASAR header hash(es) (before repack)
   const asarPath = path.join(resourcesDir, "app.asar");
   const oldHash = computeAsarHeaderHash(asarPath);

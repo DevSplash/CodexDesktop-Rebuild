@@ -29,7 +29,7 @@ const PATCHES = [
   {
     script: "patch-windows-portable-core.js",
     tier: "required",
-    description: "Disable MSIX contained-core crash on portable Windows",
+    description: "Disable MSIX contained-core & Skydive package-identity crashes on portable Windows",
   },
   {
     script: "patch-updater.js",
@@ -71,7 +71,7 @@ const PATCHES = [
   {
     script: "patch-auto-continue.js",
     tier: "optional",
-    description: "Per-thread one-shot auto-continue after quota recovery",
+    description: "Per-thread auto-continue after quota recovery",
   },
 ];
 

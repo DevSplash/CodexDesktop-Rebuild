@@ -85,8 +85,78 @@ const INJECTED = String.raw`
       bypass:String(cfg.bypass||cfg.no_proxy||cfg.noProxy||"").trim()
     };
   }
+  function hasKeyCI(obj, name){
+    var target=name.toLowerCase();
+    for(var k of Object.keys(obj)){
+      if(k.toLowerCase()===target&&obj[k]!=null&&obj[k]!=="") return true;
+    }
+    return false;
+  }
+  function collectProxyEnv(cfg){
+    var out={};
+    if(cfg&&cfg.server){
+      out.HTTP_PROXY=process.env.HTTP_PROXY||cfg.server;
+      out.HTTPS_PROXY=process.env.HTTPS_PROXY||cfg.server;
+      out.ALL_PROXY=process.env.ALL_PROXY||cfg.server;
+      out.http_proxy=process.env.http_proxy||cfg.server;
+      out.https_proxy=process.env.https_proxy||cfg.server;
+      out.all_proxy=process.env.all_proxy||cfg.server;
+      out.ws_proxy=process.env.ws_proxy||cfg.server;
+      out.wss_proxy=process.env.wss_proxy||cfg.server;
+      if(cfg.bypass){
+        out.NO_PROXY=process.env.NO_PROXY||cfg.bypass;
+        out.no_proxy=process.env.no_proxy||cfg.bypass;
+      }
+      return out;
+    }
+    var keys=["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY","http_proxy","https_proxy","all_proxy","no_proxy","ws_proxy","wss_proxy"];
+    for(var k of keys){
+      if(process.env[k]) out[k]=process.env[k];
+    }
+    return out;
+  }
+  function mergeChildEnv(envObj, cfg){
+    if(!envObj||typeof envObj!=="object") return envObj;
+    var isSkydive=Boolean(envObj.SKYDIVE_SETTINGS_SOCKET);
+    if(!cfg&&!isSkydive) return envObj;
+    var proxyEnv=collectProxyEnv(cfg);
+    var copy=Object.assign({},envObj);
+    for(var k of Object.keys(proxyEnv)){
+      if(copy[k]==null||copy[k]==="") copy[k]=proxyEnv[k];
+    }
+    if(isSkydive&&process.platform==="win32"){
+      var winKeys=["PATH","ComSpec","PATHEXT","WINDIR","SystemDrive","NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE"];
+      for(var wk of winKeys){
+        if(!hasKeyCI(copy,wk)&&process.env[wk]) copy[wk]=process.env[wk];
+      }
+    }
+    return copy;
+  }
+  function patchChildProcess(cfg){
+    try{
+      var cp=require("node:child_process");
+      if(cp.__codexProxyPatched) return;
+      cp.__codexProxyPatched=true;
+      var origSpawn=cp.spawn;
+      if(typeof origSpawn==="function"){
+        cp.spawn=function(cmd,args,opts){
+          if(Array.isArray(args)){
+            if(opts&&typeof opts==="object"&&opts.env){
+              var nextOpts=Object.assign({},opts,{env:mergeChildEnv(opts.env,cfg)});
+              return origSpawn.call(this,cmd,args,nextOpts);
+            }
+          }else if(args&&typeof args==="object"&&args.env){
+            var nextArgs=Object.assign({},args,{env:mergeChildEnv(args.env,cfg)});
+            return origSpawn.call(this,cmd,nextArgs);
+          }
+          return origSpawn.apply(this,arguments);
+        };
+      }
+    }catch(e){ console.warn("[Codex Proxy] child_process hook failed:",e); }
+  }
   try{
     var cfg=loadProxyConfig();
+    patchChildProcess(cfg);
     if(!cfg) return;
     process.env.HTTP_PROXY=process.env.HTTP_PROXY||cfg.server;
     process.env.HTTPS_PROXY=process.env.HTTPS_PROXY||cfg.server;
@@ -94,6 +164,8 @@ const INJECTED = String.raw`
     process.env.http_proxy=process.env.http_proxy||cfg.server;
     process.env.https_proxy=process.env.https_proxy||cfg.server;
     process.env.all_proxy=process.env.all_proxy||cfg.server;
+    process.env.ws_proxy=process.env.ws_proxy||cfg.server;
+    process.env.wss_proxy=process.env.wss_proxy||cfg.server;
     if(cfg.bypass){
       process.env.NO_PROXY=process.env.NO_PROXY||cfg.bypass;
       process.env.no_proxy=process.env.no_proxy||cfg.bypass;
